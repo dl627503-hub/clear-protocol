@@ -1,13 +1,137 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
+  --base: #f8f8fa;
+  --card: #ffffff;
+  --line: #e5e5ea;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html,
+body {
+  background: var(--base);
+  color: #09090b;
+  overflow-x: clip;
 }
 
 body {
-  background: #050507;
-  color: #e4e4e7;
+  margin: 0;
+  -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
+}
+
+button,
+summary {
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:focus-visible {
+  outline: 2px solid #09090b;
+  outline-offset: 2px;
+}
+
+.top-light::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 440px;
+  background: radial-gradient(70% 200px at 50% 220px, #ffffff, transparent);
+  pointer-events: none;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
+}
+
+.rise {
+  animation: rise 0.5s var(--ease-out) both;
+  animation-delay: var(--delay, 0ms);
+}
+
+.grow-x {
+  transform-origin: left;
+  animation: grow-x 1s var(--ease-out) both;
+  animation-delay: var(--delay, 0ms);
+}
+
+.sweep {
+  animation: sweep 2.2s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate;
+  will-change: transform;
+}
+
+.breathe {
+  animation: breathe 2.2s ease-in-out infinite;
+}
+
+.phase {
+  opacity: 0.3;
+  animation: light 0.4s ease forwards;
+  animation-delay: var(--delay, 0ms);
+}
+
+.draw {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  transition: stroke-dashoffset 0.3s var(--ease-out);
+}
+
+[aria-checked="true"] .draw {
+  stroke-dashoffset: 0;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@keyframes grow-x {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes sweep {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes light {
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+  .rise,
+  .grow-x {
+    animation-delay: 0ms !important;
+  }
+  .sweep {
+    display: none;
+  }
 }
