@@ -3,12 +3,16 @@
 import { ChangeEvent, CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type {
+  Answer,
+  Assessment,
   Budget,
   Filter,
   Goal,
   Phase,
   ProgressComparison,
+  Question,
   Routine,
+  ScanEvent,
   ScanResult,
   SkinFeel,
   Step,
@@ -31,7 +35,11 @@ type Dossier =
   | "clash_rules"
   | "lifestyle_factors"
   | "roadmap"
-  | "progress_comparison";
+  | "progress_comparison"
+  | "tier"
+  | "concerns"
+  | "natural_features"
+  | "clarifying_questions";
 type StoredResult = Pick<ScanResult, Core> &
   Partial<Pick<ScanResult, Dossier>> & {
     am_routine: AnyStep[];
@@ -46,6 +54,9 @@ type Entry = {
   filters?: Filter[];
   id: string;
   date: string;
+  scale?: number;
+  before?: number;
+  answers?: Answer[];
   result: StoredResult;
 };
 type Checks = { day: string; done: Record<string, string[]> };
@@ -79,6 +90,7 @@ const DEFAULT_CONTEXT: Context = {
   filters: [],
 };
 const PREFS_KEY = "clearprotocol.prefs.v1";
+const SCALE = 2;
 
 const HISTORY_KEY = "clearprotocol.history.v1";
 const CHECKS_KEY = "clearprotocol.checks.v1";
@@ -119,8 +131,7 @@ function isEntry(value: unknown): value is Entry {
     typeof r?.clarity_index === "number" &&
     typeof r.headline === "string" &&
     METRICS.every(([key]) => typeof r.metrics?.[key]?.score === "number") &&
-    [r.stop_doing, r.am_routine, r.pm_routine, r.cautions].every(Array.isArray) &&
-    (Array.isArray(r.timeline) || typeof r.roadmap?.days_1_7?.expect === "string")
+    [r.stop_doing, r.am_routine, r.pm_routine, r.cautions].every(Array.isArray)
   );
 }
 
@@ -294,9 +305,10 @@ function drawShareCard(entry: Entry): Promise<File> {
   });
 
   box(80, 1110, 920, 160);
-  text("One habit to stop", 116, 1158, `600 26px ${sans}`, "#2D5A43");
+  const habit = result.stop_doing[0]?.habit;
+  text(habit ? "One habit to stop" : "Keep doing", 116, 1158, `600 26px ${sans}`, "#2D5A43");
   ctx.font = `400 32px ${sans}`;
-  wrap(ctx, result.stop_doing[0]?.habit ?? "", 848, 2).forEach((line, i) =>
+  wrap(ctx, habit ?? "Daily broad-spectrum SPF 30 or higher", 848, 2).forEach((line, i) =>
     text(line, 116, 1204 + i * 42, `400 32px ${sans}`),
   );
 
@@ -421,8 +433,8 @@ function ScanScreen({ photo, onCancel }: { photo: string | null; onCancel: () =>
     const tick = (now: number) => {
       start ||= now;
       const seconds = (now - start) / 1000;
-      setProgress(92 * (1 - Math.exp(-seconds / 35)));
-      setStep(seconds > 20 ? 1 : 0);
+      setProgress(92 * (1 - Math.exp(-seconds / 9)));
+      setStep(seconds > 7 ? 1 : 0);
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
@@ -460,7 +472,7 @@ function ScanScreen({ photo, onCancel }: { photo: string | null; onCancel: () =>
             <span key={s} className={`h-1.5 w-6 rounded-full ${i <= step ? "bg-[var(--accent)]" : "bg-[var(--line)]"}`} />
           ))}
         </div>
-        <p className="mt-4 text-[13px] text-[var(--muted)]">A detailed report can take a few minutes. Keep this screen open.</p>
+        <p className="mt-4 text-[13px] text-[var(--muted)]">Your score appears first, then your routine.</p>
         <button type="button" onClick={onCancel} className={`${quiet} mt-6 px-6`}>
           Cancel
         </button>
@@ -531,7 +543,10 @@ function Notes({ items }: { items: string[] }) {
 
 function ProgressCard({ history, onOpen }: { history: Entry[] | null; onOpen: (e: Entry) => void }) {
   const latest = history?.[0];
-  const delta = history && history.length > 1 ? history[0].result.clarity_index - history[1].result.clarity_index : null;
+  const delta =
+    history && history.length > 1 && history[0].scale === history[1].scale
+      ? history[0].result.clarity_index - history[1].result.clarity_index
+      : null;
 
   return (
     <section className="card flex h-[176px] flex-col p-4" aria-label="Your progress">
@@ -541,7 +556,9 @@ function ProgressCard({ history, onOpen }: { history: Entry[] | null; onOpen: (e
           <div className="mt-1 flex items-baseline gap-2">
             <span className="serif text-[40px] tabular-nums">{latest.result.clarity_index}</span>
             {delta === null ? (
-              <span className="text-[13px] text-[var(--muted)]">First scan saved</span>
+              <span className="text-[13px] text-[var(--muted)]">
+                {history && history.length > 1 ? "New scoring scale" : "First scan saved"}
+              </span>
             ) : (
               <span className={`text-[14px] font-semibold tabular-nums ${delta > 0 ? "text-[var(--accent)]" : "text-[var(--muted)]"}`}>
                 {signed(delta)} pts <span className="font-normal text-[var(--muted)]">vs. previous</span>
@@ -573,7 +590,11 @@ function ProgressCard({ history, onOpen }: { history: Entry[] | null; onOpen: (e
 }
 
 function Trend({ history }: { history: Entry[] }) {
-  const scores = history.slice(0, 12).map((e) => e.result.clarity_index).reverse();
+  const scores = history
+    .filter((e) => e.scale === history[0].scale)
+    .slice(0, 12)
+    .map((e) => e.result.clarity_index)
+    .reverse();
   const points = scores
     .map((s, i) => `${8 + (i * 304) / (scores.length - 1)},${88 - s * 0.8}`)
     .join(" ");
@@ -610,7 +631,7 @@ function HistoryView({
         <p className="card p-5 text-[14px] text-[var(--muted)]">No scans saved on this device yet.</p>
       ) : (
         <>
-          {history.length > 1 && <Trend history={history} />}
+          {history.filter((e) => e.scale === history[0].scale).length > 1 && <Trend history={history} />}
           <ul className="card divide-y divide-[var(--line)] overflow-hidden">
             {history.map((entry, i) => {
               const previous = history[i + 1];
@@ -626,7 +647,9 @@ function HistoryView({
                       <span className="block truncate text-[14px] font-medium">{entry.result.headline}</span>
                       <span className="block text-[12px] tabular-nums text-[var(--muted)]">
                         {longDate(entry.date)}
-                        {previous && ` · ${signed(entry.result.clarity_index - previous.result.clarity_index)} pts`}
+                        {previous &&
+                          previous.scale === entry.scale &&
+                          ` · ${signed(entry.result.clarity_index - previous.result.clarity_index)} pts`}
                       </span>
                     </span>
                     <Icon d={ICONS.chevron} className="h-4 w-4 shrink-0 text-[var(--muted)]" />
@@ -876,16 +899,22 @@ const PHASES = [
   ["weeks_5_8", "Weeks 5–8", "Visible Clarity & Tone Results"],
 ] as const;
 
+const UPKEEP = ["Settle In", "Stay Consistent", "Protect Long-Term"];
+
 function Roadmap({ result }: { result: StoredResult }) {
   const roadmap: Record<string, Phase> | undefined = result.roadmap;
+  const clear = result.tier === "clear";
+  if (!roadmap && !result.timeline?.length) return null;
   return (
-    <Disclosure title={roadmap ? "8-Week Transformation Roadmap" : "What to expect"}>
+    <Disclosure
+      title={roadmap ? `8-Week ${clear ? "Maintenance" : "Transformation"} Roadmap` : "What to expect"}
+    >
       <ol className="divide-y divide-[var(--line)]">
         {roadmap
-          ? PHASES.map(([key, when, name]) => (
+          ? PHASES.map(([key, when, name], i) => (
               <li key={key} className="space-y-2 py-4">
                 <h3 className="text-[15px] font-semibold">
-                  {when} <span className="font-normal text-[var(--muted)]">· {name}</span>
+                  {when} <span className="font-normal text-[var(--muted)]">· {clear ? UPKEEP[i] : name}</span>
                 </h3>
                 <Field title="Expect">{roadmap[key].expect}</Field>
                 <Field title="Do">{roadmap[key].do_this}</Field>
@@ -907,6 +936,7 @@ function AvoidList({ result }: { result: StoredResult }) {
     <div className="space-y-3">
       <section className="card divide-y divide-[var(--line)] px-4">
         <h3 className={`py-3 ${sectionTitle}`}>Habits to stop</h3>
+        {result.stop_doing.length === 0 && <p className={`py-4 ${body}`}>Nothing stood out. Keep doing what works.</p>}
         {result.stop_doing.map((s, i) => (
           <div key={i} className="py-4">
             <h4 className="text-[15px] font-semibold">{noWidow(s.habit)}</h4>
@@ -948,6 +978,50 @@ function AvoidList({ result }: { result: StoredResult }) {
   );
 }
 
+function RefineCard({
+  questions,
+  onSubmit,
+}: {
+  questions: Question[];
+  onSubmit: (answers: Answer[]) => void;
+}) {
+  const [picked, setPicked] = useState<Record<number, string>>({});
+  const answers = questions.flatMap((q, i) => (picked[i] ? [{ question: q.question, answer: picked[i] }] : []));
+  return (
+    <section className="card space-y-4 p-4" aria-label="Refine your audit">
+      <div>
+        <h2 className="text-[16px] font-semibold">Refine Your Audit</h2>
+        <p className="text-[13px] text-[var(--muted)]">A photo can’t tell everything. Answer what you can.</p>
+      </div>
+      {questions.map((q, i) => (
+        <fieldset key={q.question}>
+          <legend className="text-[14px] font-medium leading-snug">{noWidow(q.question)}</legend>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {q.options.map((option) => (
+              <button
+                key={option}
+                type="button"
+                aria-pressed={picked[i] === option}
+                onClick={() => setPicked({ ...picked, [i]: option })}
+                className={`press min-h-[44px] rounded-full border px-4 text-[13px] font-medium ${
+                  picked[i] === option
+                    ? "border-[var(--accent)] bg-[var(--accent-wash)] text-[var(--accent)]"
+                    : "border-[var(--line)]"
+                }`}
+              >
+                {option}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      ))}
+      <button type="button" disabled={!answers.length} onClick={() => onSubmit(answers)} className={primary}>
+        Recalculate Score & Routine
+      </button>
+    </section>
+  );
+}
+
 type Tab = "am" | "pm" | "avoid";
 
 function ResultView({
@@ -955,6 +1029,11 @@ function ResultView({
   photo,
   saved,
   done,
+  covered,
+  planning,
+  problem,
+  onRefine,
+  onRetry,
   onToggle,
   onBack,
 }: {
@@ -962,6 +1041,11 @@ function ResultView({
   photo: string | null;
   saved: boolean;
   done: string[];
+  covered: boolean;
+  planning: boolean;
+  problem: string;
+  onRefine: (answers: Answer[]) => void;
+  onRetry: () => void;
   onToggle: (key: string) => void;
   onBack: () => void;
 }) {
@@ -1017,7 +1101,7 @@ function ResultView({
             width={44}
             height={44}
             className="h-11 w-11 rounded-full object-cover"
-            style={{ viewTransitionName: "selfie" } as CSSProperties}
+            style={{ viewTransitionName: covered ? "none" : "selfie" } as CSSProperties}
           />
         ) : (
           <span className="w-11" />
@@ -1059,6 +1143,42 @@ function ResultView({
         </p>
       )}
 
+      {problem && (
+        <div role="alert" className="rounded-2xl border border-[#F1C9CC] bg-[#FFF5F5] p-4 text-[14px] text-[#8E1C27]">
+          <p>{problem}</p>
+          {photo && (
+            <button type="button" onClick={onRetry} className="press min-h-[44px] font-semibold underline">
+              Try again
+            </button>
+          )}
+        </div>
+      )}
+
+      {entry.answers?.length ? (
+        <section className="card p-4" aria-label="Your answers">
+          <h2 className={sectionTitle}>
+            Updated with your answers
+            {entry.before !== undefined && `: ${entry.before} → ${result.clarity_index}`}
+          </h2>
+          <ul className={`mt-2 space-y-1 ${body}`}>
+            {entry.answers.map((a) => (
+              <li key={a.question}>
+                {a.question} <span className="font-semibold text-[var(--ink)]">{a.answer}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : photo && result.clarifying_questions?.length ? (
+        <RefineCard questions={result.clarifying_questions} onSubmit={onRefine} />
+      ) : null}
+
+      {!!result.natural_features?.length && (
+        <p className="card p-4 text-[13px] leading-relaxed text-[var(--muted)]">
+          <span className="font-semibold text-[var(--accent)]">Not counted against you: </span>
+          {result.natural_features.join(", ")}.
+        </p>
+      )}
+
       {result.see_professional && (
         <p className="rounded-2xl border border-[#EBD9A8] bg-[#FFFBF0] p-4 text-[14px] leading-relaxed text-[#6B4E0E]">
           {noWidow(result.see_professional)}
@@ -1080,6 +1200,21 @@ function ResultView({
         value={tab}
         onChange={setTab}
       />
+      {planning && !result.am_routine.length && (
+        <p role="status" className="card animate-pulse p-5 text-center text-[14px] text-[var(--muted)]">
+          Personalizing your routine…
+        </p>
+      )}
+      {!planning && !problem && !result.am_routine.length && (
+        <div className="card p-4 text-center text-[14px] text-[var(--muted)]">
+          <p>The routine for this scan didn’t finish.</p>
+          {photo && (
+            <button type="button" onClick={onRetry} className="press min-h-[44px] font-semibold text-[var(--accent)]">
+              Try again
+            </button>
+          )}
+        </div>
+      )}
       <div key={tab} className="enter">
         {tab === "avoid" ? (
           <AvoidList result={result} />
@@ -1130,7 +1265,10 @@ export default function Page() {
   const [photo, setPhoto] = useState<string | null>(null);
   const [history, setHistory] = useState<Entry[] | null>(null);
   const [checks, setChecks] = useState<Checks>({ day: "", done: {} });
-  const [open, setOpen] = useState<{ entry: Entry; fresh: boolean; saved: boolean } | null>(null);
+  const [open, setOpen] = useState<{ entry: Entry; saved: boolean } | null>(null);
+  const [planningId, setPlanningId] = useState("");
+  const [problem, setProblem] = useState<{ id: string; text: string }>({ id: "", text: "" });
+  const photos = useRef(new Map<string, string>());
   const [error, setError] = useState("");
   const cameraRef = useRef<HTMLInputElement>(null);
   const libraryRef = useRef<HTMLInputElement>(null);
@@ -1160,52 +1298,132 @@ export default function Page() {
     write(PREFS_KEY, next);
   }
 
-  async function scan(dataUrl: string) {
+  function save(entry: Entry, isNew: boolean): boolean {
+    const stored = loadHistory();
+    const exists = stored.some((e) => e.id === entry.id);
+    if (!exists && !isNew) return false;
+    const next = exists
+      ? stored.map((e) => (e.id === entry.id ? entry : e))
+      : [entry, ...stored].slice(0, HISTORY_LIMIT);
+    const saved = write(HISTORY_KEY, next);
+    setHistory(saved ? next : [entry, ...stored.filter((e) => e.id !== entry.id)]);
+    setOpen((current) => (current?.entry.id === entry.id ? { entry, saved } : current));
+    return saved;
+  }
+
+  function resetChecks(id: string) {
+    const current = loadChecks();
+    delete current.done[id];
+    write(CHECKS_KEY, current);
+    setChecks(current);
+  }
+
+  async function scan(dataUrl: string, base?: Entry, answers: Answer[] = []) {
     const run = ++runRef.current;
-    setStatus("scanning");
-    setError("");
+    requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
+    setStatus("scanning");
+    setError("");
+    setProblem({ id: "", text: "" });
+
+    const settings: Context = base
+      ? {
+          goal: base.goal as Goal,
+          skinFeel: base.skinFeel as SkinFeel,
+          routine: base.routine as Routine,
+          budget: base.budget ?? context.budget,
+          filters: base.filters ?? context.filters,
+        }
+      : context;
+    const id = base?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const date = base?.date ?? new Date().toISOString();
+    const previous = loadHistory().find((e) => e.scale === SCALE && e.id !== id && e.date < date);
+    let entry: Entry | null = null;
+
+    function handle(event: ScanEvent) {
+      if (run !== runRef.current) return;
+      if (event.type === "assessment") {
+        const data: Assessment = event.data;
+        entry = {
+          ...settings,
+          id,
+          date,
+          scale: SCALE,
+          answers: answers.length ? answers : base?.answers,
+          before: answers.length ? base?.result.clarity_index : base?.before,
+          result: { ...data, cautions: [], am_routine: [], pm_routine: [] },
+        };
+        if (!isEntry(entry)) throw new Error("The analysis was incomplete. Please try again.");
+        const first: Entry = entry;
+        photos.current.set(id, dataUrl);
+        const saved = save(first, !base);
+        void morph(() => {
+          setOpen({ entry: entry ?? first, saved });
+          setPlanningId(id);
+          setStatus("idle");
+        });
+        window.scrollTo(0, 0);
+      } else if (event.type === "error") {
+        if (!entry) throw new Error(event.message);
+        setProblem({ id, text: event.message });
+      } else if (entry && event.type !== "ping" && event.type !== "done") {
+        const patch: Partial<ScanResult> =
+          event.type === "comparison" ? { progress_comparison: event.data } : event.data;
+        entry = { ...entry, result: { ...entry.result, ...patch } };
+        if (event.type === "routine" && base) resetChecks(id);
+        save(entry, false);
+      }
+    }
+
     try {
       const res = await fetch("/api/scan", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           image: dataUrl.split(",")[1],
-          ...context,
-          previous: summarize(loadHistory()[0]),
+          ...settings,
+          previous: summarize(previous),
+          refine: base?.result.tier && {
+            answers: answers.length ? answers : (base.answers ?? []),
+            prior: {
+              tier: base.result.tier,
+              clarity_index: base.result.clarity_index,
+              concerns: base.result.concerns?.map((c) => `${c.zone}: ${c.finding}`) ?? [],
+            },
+          },
         }),
         signal: controller.signal,
       });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data || data.error) {
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => null);
         throw new Error(data?.error || "Analysis failed. Please try again.");
       }
-      if (run !== runRef.current) return;
-
-      const entry: Entry = {
-        ...context,
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        date: new Date().toISOString(),
-        result: data as ScanResult,
-      };
-      if (!isEntry(entry)) throw new Error("The analysis was incomplete. Please try again.");
-      const next = [entry, ...loadHistory()].slice(0, HISTORY_LIMIT);
-      const saved = write(HISTORY_KEY, next);
-      await morph(() => {
-        setHistory(saved ? next : [entry, ...(history ?? [])]);
-        setOpen({ entry, fresh: true, saved });
-        setStatus("idle");
-      });
-      window.scrollTo(0, 0);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const text of lines) if (text) handle(JSON.parse(text) as ScanEvent);
+        if (done) break;
+      }
+      if (!entry) throw new Error("The connection dropped. Please try again.");
     } catch (e) {
       if (controller.signal.aborted || run !== runRef.current) return;
-      setError(
-        e instanceof TypeError
-          ? "Network error. Check your connection and retry."
-          : (e as Error).message,
-      );
-      setStatus("idle");
+      const message =
+        e instanceof TypeError ? "Network error. Check your connection and retry." : (e as Error).message;
+      if (entry || base) setProblem({ id, text: message });
+      else setError(message);
+    } finally {
+      const latest = entry as Entry | null;
+      if (base?.result.am_routine.length && latest && !latest.result.am_routine.length) save(base, false);
+      if (run === runRef.current) {
+        setPlanningId("");
+        setStatus("idle");
+      }
     }
   }
 
@@ -1231,11 +1449,12 @@ export default function Page() {
   function cancel() {
     runRef.current++;
     requestRef.current?.abort();
+    setPlanningId("");
     setStatus("idle");
   }
 
   function show(entry: Entry) {
-    setOpen({ entry, fresh: false, saved: true });
+    setOpen({ entry, saved: true });
     window.scrollTo(0, 0);
   }
 
@@ -1262,6 +1481,11 @@ export default function Page() {
   }
 
   function clear() {
+    runRef.current++;
+    requestRef.current?.abort();
+    photos.current.clear();
+    setPlanningId("");
+    setPhoto(null);
     try {
       window.localStorage.removeItem(HISTORY_KEY);
       window.localStorage.removeItem(CHECKS_KEY);
@@ -1287,9 +1511,14 @@ export default function Page() {
           <ResultView
             key={open.entry.id}
             entry={open.entry}
-            photo={open.fresh ? photo : null}
+            photo={photos.current.get(open.entry.id) ?? null}
             saved={open.saved}
             done={checks.day === today() ? (checks.done[open.entry.id] ?? []) : []}
+            covered={busy}
+            planning={planningId === open.entry.id}
+            problem={problem.id === open.entry.id ? problem.text : ""}
+            onRefine={(answers) => scan(photos.current.get(open.entry.id)!, open.entry, answers)}
+            onRetry={() => scan(photos.current.get(open.entry.id)!, open.entry)}
             onToggle={toggle}
             onBack={() => setOpen(null)}
           />
