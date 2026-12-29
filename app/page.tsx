@@ -22,7 +22,9 @@ import type {
 } from "./api/scan/route";
 import {
   BUDGETS,
+  DERM_NOTE,
   MEMORY_KEY,
+  PROTOCOLS,
   buildMemoryContextSummary,
   buildWeeklySchedule,
   emptyMemory,
@@ -37,6 +39,7 @@ import {
   recordUse,
   saveSkinMemory,
   unflagIrritant,
+  warrantsDermatologist,
   type Cadence,
   type CostEstimate,
   type Irritant,
@@ -44,6 +47,7 @@ import {
   type WeeklySchedule,
 } from "../lib/skin-engine";
 import { analyzeAndPreparePhoto, photoStatus, type PreparedPhoto } from "../lib/vision-prep";
+import { SAMPLE_CONTEXT, sampleAudit } from "../lib/sample-audit";
 
 /* ------------------------------------------------------------------ types */
 
@@ -156,7 +160,8 @@ const CHECKS_KEY = "clearprotocol.checks.v1";
 const STREAK_KEY = "clearprotocol.streak.v1";
 const HISTORY_LIMIT = 50;
 const STREAK_LIMIT = 400;
-const SCALE = 2;
+/* Bumped when the score bands change, so scores from different scales are never compared. */
+const SCALE = 3;
 
 const DISCLAIMER =
   "AI cosmetic estimate from one photo. Not medical advice or a diagnosis. Lighting and camera affect scores.";
@@ -390,7 +395,8 @@ const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1
 
 const firstSentence = (text: string) => text.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? text;
 
-const toneOfScore = (score: number): Tone => (score >= 80 ? "good" : score >= 65 ? "mid" : "low");
+/* Green for clear and mostly clear, gold for mild and moderate, terracotta for severe. */
+const toneOfScore = (score: number): Tone => (score >= 76 ? "good" : score >= 45 ? "mid" : "low");
 
 /* A risk metric reads the other way round: lower is better. */
 const toneOfMetric = (score: number, isRisk: boolean): Tone =>
@@ -414,7 +420,7 @@ function scheduleFor(entry: Entry): WeeklySchedule {
   const pm = detailed(result.pm_routine);
   if (am.length !== result.am_routine.length || pm.length !== result.pm_routine.length) return { am: [], pm: [] };
   if (isSchedule(result.weekly_schedule, am.length, pm.length)) return result.weekly_schedule;
-  return buildWeeklySchedule(am, pm, { skinFeel: entry.skinFeel, routine: entry.routine });
+  return buildWeeklySchedule(am, pm, { skinFeel: entry.skinFeel, routine: entry.routine, tier: result.tier });
 }
 
 function topFocus(result: StoredResult): string {
@@ -520,7 +526,7 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-async function drawShareCard(entry: Entry, selfie: string | null): Promise<File> {
+async function drawShareCard(entry: Entry, selfie: string | null, sample = false): Promise<File> {
   const image = selfie ? await loadImage(selfie) : null;
   const canvas = document.createElement("canvas");
   canvas.width = 1080;
@@ -573,7 +579,8 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
   ctx.fill();
 
   text("clearprotocol", 96, 130, `400 50px ${serif}`, INK.onNight);
-  text(longDate(entry.date), 984, 128, `400 28px ${sans}`, INK.onNightSoft, "right");
+  if (sample) text("Sample, not a real scan", 984, 128, `600 30px ${sans}`, INK.midLight, "right");
+  else text(longDate(entry.date), 984, 128, `400 28px ${sans}`, INK.onNightSoft, "right");
   ctx.fillStyle = INK.midLight;
   rounded(ctx, 96, 156, 72, 6, 3);
   ctx.fill();
@@ -626,7 +633,10 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
   text("Top focus", 114, 1215 + nudge, `600 24px ${sans}`, accent);
   focus.forEach((line, i) => text(line, 114, 1252 + nudge + i * 34, `400 28px ${sans}`));
 
-  text("AI cosmetic estimate from one photo. Not medical advice.", 540, 1330, `400 22px ${sans}`, INK.taupe, "center");
+  const small = sample
+    ? "Illustrative sample. Not a real scan or medical advice."
+    : "AI cosmetic estimate from one photo. Not medical advice.";
+  text(small, 540, 1330, `400 22px ${sans}`, INK.taupe, "center");
 
   return new Promise((resolve, reject) =>
     canvas.toBlob(
@@ -1061,6 +1071,7 @@ function HomeHero({
   onOpen,
   onCamera,
   onLibrary,
+  onSample,
   error,
   onRetry,
 }: {
@@ -1069,6 +1080,7 @@ function HomeHero({
   onOpen: (e: Entry) => void;
   onCamera: () => void;
   onLibrary: () => void;
+  onSample: () => void;
   error: string;
   onRetry?: () => void;
 }) {
@@ -1157,6 +1169,13 @@ function HomeHero({
           <span className="max-[359px]:sr-only">Upload</span>
         </button>
       </div>
+      <button
+        type="button"
+        onClick={onSample}
+        className="press -mb-2.5 mt-1 min-h-[44px] w-full text-[13px] font-semibold text-[var(--on-night-soft)] underline decoration-white/30 underline-offset-4"
+      >
+        View Sample Audit
+      </button>
     </section>
   );
 }
@@ -1682,6 +1701,13 @@ function Hero({ entry, photo, covered }: { entry: Entry; photo: string | null; c
       </div>
       <h1 className="display mt-4 text-center text-[28px]">{noWidow(result.headline)}</h1>
 
+      {warrantsDermatologist(tierOf(result), result.concerns) && (
+        <div role="note" className="mt-4 rounded-2xl bg-[var(--surface)] p-4 text-[var(--ink)]">
+          <p className="text-[14px] font-semibold text-[var(--terra-ink)]">Worth a dermatologist visit</p>
+          <p className="mt-1 text-[13.5px] leading-relaxed">{noWidow(result.see_professional || DERM_NOTE)}</p>
+        </div>
+      )}
+
       <ul className="mt-6 space-y-3.5">
         {METRICS.map(([key, name, isRisk], i) => {
           const score = result.metrics[key].score;
@@ -1761,12 +1787,14 @@ function RefineCard({
 
 function ReadNotes({ result }: { result: StoredResult }) {
   const features = result.natural_features ?? [];
-  if (!result.photo_note && !features.length && !result.see_professional) return null;
+  /* A dermatologist recommendation sits with the score, so it isn't repeated here. */
+  const remark = warrantsDermatologist(tierOf(result), result.concerns) ? "" : result.see_professional;
+  if (!result.photo_note && !features.length && !remark) return null;
   return (
     <section className="card space-y-3 p-5" aria-label="About this read">
-      {result.see_professional && (
+      {remark && (
         <p className="rounded-2xl bg-[var(--terra-wash)] p-4 text-[14px] font-medium leading-relaxed text-[var(--terra-ink)]">
-          {noWidow(result.see_professional)}
+          {noWidow(remark)}
         </p>
       )}
       {features.length > 0 && (
@@ -1791,6 +1819,24 @@ function ReadNotes({ result }: { result: StoredResult }) {
   );
 }
 
+const FACE_OUTLINE =
+  "M100 18 C148 18 166 56 165 100 C165 128 163 147 156 167 C147 193 124 227 100 228 C76 227 53 193 44 167 C37 147 35 128 35 100 C34 56 52 18 100 18 Z";
+
+function FaceLines({ stroke }: { stroke: string }) {
+  return (
+    <g fill="none" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.1" style={{ stroke, pointerEvents: "none" }}>
+      <path d={FACE_OUTLINE} opacity="0.55" />
+      <path d="M36 108 C27 104 25 122 31 134 C34 141 38 142 41 140 M164 108 C173 104 175 122 169 134 C166 141 162 142 159 140" opacity="0.4" />
+      <path d="M59 97 C67 90 79 89 89 95 M111 95 C121 89 133 90 141 97" opacity="0.6" />
+      <path d="M62 108 C69 101 80 101 87 108 C80 113 69 113 62 108 Z M113 108 C120 101 131 101 138 108 C131 113 120 113 113 108 Z" opacity="0.6" />
+      <circle cx="74.5" cy="107" r="2.6" opacity="0.5" />
+      <circle cx="125.5" cy="107" r="2.6" opacity="0.5" />
+      <path d="M97 104 C96 120 92 134 89 143 C93 148 96 147 100 150 C104 147 107 148 111 143" opacity="0.45" />
+      <path d="M80 179 C87 176 93 172 100 176 C107 172 113 176 120 179 C113 186 107 189 100 189 C93 189 87 186 80 179 Z M80 179 C91 181 109 181 120 179" opacity="0.55" />
+    </g>
+  );
+}
+
 /* The four-zone diagram. `night` is the version on the dark home card. */
 function FaceMap({
   looks,
@@ -1803,15 +1849,13 @@ function FaceMap({
   onSelect: (key: ZoneKey) => void;
   night?: boolean;
 }) {
-  const outline =
-    "M100 18 C148 18 166 56 165 100 C165 128 163 147 156 167 C147 193 124 227 100 228 C76 227 53 193 44 167 C37 147 35 128 35 100 C34 56 52 18 100 18 Z";
   return (
     <svg
       viewBox="20 12 160 222"
       className={night ? "block w-[118px] shrink-0" : "mx-auto mt-2 block w-full max-w-[200px]"}
       aria-hidden="true"
     >
-      <path d={outline} style={{ fill: night ? "rgba(255,255,255,0.05)" : "var(--surface)" }} />
+      <path d={FACE_OUTLINE} style={{ fill: night ? "rgba(255,255,255,0.05)" : "var(--surface)" }} />
       {ZONES.map(([key]) => {
         const look = looks[key];
         const active = key === selected;
@@ -1831,22 +1875,7 @@ function FaceMap({
           />
         ));
       })}
-      <g
-        fill="none"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.1"
-        style={{ stroke: night ? "#ffffff" : "var(--ink)", pointerEvents: "none" }}
-      >
-        <path d={outline} opacity="0.55" />
-        <path d="M36 108 C27 104 25 122 31 134 C34 141 38 142 41 140 M164 108 C173 104 175 122 169 134 C166 141 162 142 159 140" opacity="0.4" />
-        <path d="M59 97 C67 90 79 89 89 95 M111 95 C121 89 133 90 141 97" opacity="0.6" />
-        <path d="M62 108 C69 101 80 101 87 108 C80 113 69 113 62 108 Z M113 108 C120 101 131 101 138 108 C131 113 120 113 113 108 Z" opacity="0.6" />
-        <circle cx="74.5" cy="107" r="2.6" opacity="0.5" />
-        <circle cx="125.5" cy="107" r="2.6" opacity="0.5" />
-        <path d="M97 104 C96 120 92 134 89 143 C93 148 96 147 100 150 C104 147 107 148 111 143" opacity="0.45" />
-        <path d="M80 179 C87 176 93 172 100 176 C107 172 113 176 120 179 C113 186 107 189 100 189 C93 189 87 186 80 179 Z M80 179 C91 181 109 181 120 179" opacity="0.55" />
-      </g>
+      <FaceLines stroke={night ? "#ffffff" : "var(--ink)"} />
     </svg>
   );
 }
@@ -2184,7 +2213,9 @@ function Protocol({
   swapped,
   onUndo,
   schedule,
+  note,
 }: {
+  note?: string;
   schedule: WeeklySchedule;
   result: StoredResult;
   budget?: Budget;
@@ -2195,11 +2226,13 @@ function Protocol({
   failed: boolean;
   onRetry?: () => void;
   onToggle: (key: string) => void;
-  onSwap: (slot: Slot, index: number) => void;
+  onSwap?: (slot: Slot, index: number) => void;
   swapped: string;
   onUndo: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("am");
+  const protocol = PROTOCOLS[tierOf(result)];
+  const easing = [...schedule.am, ...schedule.pm].some((c) => c.active && c.days.length <= 2);
   const todayIndex = weekdayIndex(new Date());
   /* Null follows today, even if the app stays open past midnight. */
   const [picked, setPicked] = useState<number | null>(null);
@@ -2219,7 +2252,11 @@ function Protocol({
 
   return (
     <section aria-label="Your protocol">
-      <h2 className={`${heading} mb-3 px-1`}>Your protocol</h2>
+      <h2 className={`${heading} px-1`}>Your protocol</h2>
+      <div className="mb-3 mt-1.5 px-1">
+        <p className="text-[15px] font-semibold text-[var(--emerald)]">{protocol.name}</p>
+        <p className="mt-0.5 text-[13px] leading-snug text-[var(--taupe)]">{noWidow(protocol.note)}</p>
+      </div>
       <div className="frost sticky top-[calc(env(safe-area-inset-top)+3.9rem)] z-10 rounded-[22px] border border-[var(--line)] p-1.5 shadow-[0_12px_28px_-14px_rgba(20,25,35,0.3)]">
         <Segmented<Tab>
           label="Routine"
@@ -2249,10 +2286,17 @@ function Protocol({
       </div>
 
       {scheduled && tab !== "avoid" && <WeekStrip schedule={schedule} day={day} onDay={(d) => setPicked(d === todayIndex ? null : d)} />}
+      {scheduled && tab !== "avoid" && easing && (
+        <p className="mt-2 px-1 text-[13px] leading-snug text-[var(--taupe)]">
+          {noWidow("Stronger steps start on two days a week. Add a third only after two calm weeks.")}
+        </p>
+      )}
 
       <p role="status" className="my-3 px-1 text-[13px] text-[var(--taupe)]">
         {!isToday && tab !== "avoid"
           ? `Previewing ${DAY_LONG[day]}. Check-offs are for today.`
+          : note
+          ? note
           : relevant.length > 0 && completed === relevant.length
           ? `${scope} complete. ${streak}-day streak.`
           : streak
@@ -2310,7 +2354,7 @@ function Protocol({
                 isToday={isToday}
                 checked={done.includes(`${tab}-${i}`)}
                 onToggle={() => onToggle(`${tab}-${i}`)}
-                onSwap={planning ? undefined : () => onSwap(tab, i)}
+                onSwap={planning || !onSwap ? undefined : () => onSwap(tab, i)}
               />
             ))}
           </ol>
@@ -2334,7 +2378,7 @@ function Protocol({
   );
 }
 
-function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) {
+function ShareSection({ entry, photo, sample = false }: { entry: Entry; photo: string | null; sample?: boolean }) {
   const [includePhoto, setIncludePhoto] = useState(false);
   const [card, setCard] = useState<{ file: File; url: string; withPhoto: boolean } | null>(null);
   const [message, setMessage] = useState("");
@@ -2344,7 +2388,7 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
 
   useEffect(() => {
     let live = true;
-    drawShareCard(entry, selfie).then(
+    drawShareCard(entry, selfie, sample).then(
       (file) => {
         if (!live) return;
         const url = URL.createObjectURL(file);
@@ -2357,7 +2401,7 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
     return () => {
       live = false;
     };
-  }, [entry, selfie]);
+  }, [entry, selfie, sample]);
 
   useEffect(
     () => () => {
@@ -2392,28 +2436,36 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
             <img src={card.url} alt="Preview of your share card" className="h-full w-full object-cover" />
           )}
         </div>
-        <div className="min-w-0">
-          <label className={`flex min-h-[44px] items-center gap-3 text-[14px] font-semibold ${photo ? "cursor-pointer" : "opacity-50"}`}>
-            <input
-              type="checkbox"
-              checked={includePhoto}
-              disabled={!photo}
-              onChange={() => setIncludePhoto(!includePhoto)}
-              className="h-5 w-5 shrink-0 accent-[var(--night)]"
-            />
-            Include my selfie
-          </label>
-          <p className="mt-1 text-[12px] leading-snug text-[var(--taupe)]">
-            {photo
-              ? "Off by default. It appears only on the image you choose to share."
-              : "Photos aren’t saved, so this is only available right after a scan."}
+        {sample ? (
+          <p className="min-w-0 text-[13px] leading-relaxed text-[var(--taupe)]">
+            {noWidow("After your own scan you can share or save this as an image, with or without your selfie.")}
           </p>
-        </div>
+        ) : (
+          <div className="min-w-0">
+            <label className={`flex min-h-[44px] items-center gap-3 text-[14px] font-semibold ${photo ? "cursor-pointer" : "opacity-50"}`}>
+              <input
+                type="checkbox"
+                checked={includePhoto}
+                disabled={!photo}
+                onChange={() => setIncludePhoto(!includePhoto)}
+                className="h-5 w-5 shrink-0 accent-[var(--night)]"
+              />
+              Include my selfie
+            </label>
+            <p className="mt-1 text-[12px] leading-snug text-[var(--taupe)]">
+              {photo
+                ? "Off by default. It appears only on the image you choose to share."
+                : "Photos aren’t saved, so this is only available right after a scan."}
+            </p>
+          </div>
+        )}
       </div>
-      <button type="button" onClick={share} disabled={!ready} className="btn btn-ink mt-4 w-full">
-        <Icon d={ICONS.share} />
-        Share Card
-      </button>
+      {!sample && (
+        <button type="button" onClick={share} disabled={!ready} className="btn btn-ink mt-4 w-full">
+          <Icon d={ICONS.share} />
+          Share Card
+        </button>
+      )}
       {message && (
         <p role="status" className="mt-2 text-center text-[13px] text-[var(--taupe)]">
           {message}
@@ -2523,6 +2575,168 @@ function Deeper({ entry, budget }: { entry: Entry; budget: Budget }) {
         ]}
       />
     </>
+  );
+}
+
+/* ----------------------------------------------------------------- sample */
+
+const SAMPLE_MARKS: readonly (readonly [string, string])[] = [
+  ["var(--amber)", "Light T-zone shine"],
+  ["var(--terra-light)", "Natural cheek warmth"],
+  ["var(--terra)", "Two small chin spots"],
+  ["var(--amber-ink)", "Freckles, not counted"],
+];
+
+const FRECKLES = [[73, 127], [79, 133], [84, 126], [90, 131], [94, 123], [106, 122], [111, 127], [116, 132], [121, 124], [128, 130]] as const;
+
+function SampleFace() {
+  return (
+    <svg
+      viewBox="20 12 160 222"
+      className="block w-[132px] shrink-0"
+      role="img"
+      aria-label="Illustration of a face with light shine on the forehead and nose, warm cheeks, freckles and two small spots on the chin"
+    >
+      <defs>
+        <radialGradient id="sample-warmth">
+          <stop offset="0" style={{ stopColor: "var(--terra)" }} stopOpacity="0.34" />
+          <stop offset="1" style={{ stopColor: "var(--terra)" }} stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id="sample-shine">
+          <stop offset="0" style={{ stopColor: "var(--amber)" }} stopOpacity="0.4" />
+          <stop offset="1" style={{ stopColor: "var(--amber)" }} stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <path d={FACE_OUTLINE} style={{ fill: "var(--well)" }} />
+      <ellipse cx="100" cy="60" rx="48" ry="30" fill="url(#sample-shine)" />
+      <ellipse cx="100" cy="130" rx="14" ry="32" fill="url(#sample-shine)" />
+      <ellipse cx="65" cy="148" rx="30" ry="24" fill="url(#sample-warmth)" />
+      <ellipse cx="135" cy="148" rx="30" ry="24" fill="url(#sample-warmth)" />
+      <g style={{ fill: "var(--amber-ink)" }} opacity="0.55">
+        {FRECKLES.map(([x, y]) => (
+          <circle key={x} cx={x} cy={y} r="1.2" />
+        ))}
+      </g>
+      <g style={{ fill: "var(--terra)" }}>
+        <circle cx="87" cy="201" r="3" />
+        <circle cx="111" cy="207" r="2.5" />
+      </g>
+      <FaceLines stroke="var(--ink)" />
+    </svg>
+  );
+}
+
+/* A complete report on an illustrated face, so a first visit can look around before taking a selfie.
+   Nothing here is read from or written to the device. */
+function SampleAudit({
+  onBack,
+  onCamera,
+  onLibrary,
+}: {
+  onBack: () => void;
+  onCamera: () => void;
+  onLibrary: () => void;
+}) {
+  const [entry] = useState<Entry>(() => ({
+    ...SAMPLE_CONTEXT,
+    filters: [],
+    id: "sample",
+    date: new Date().toISOString(),
+    scale: SCALE,
+    result: sampleAudit(),
+  }));
+  const [done, setDone] = useState<string[]>([]);
+  const { result } = entry;
+  const question = result.clarifying_questions?.[0];
+
+  return (
+    <div className="enter space-y-4">
+      <header className="frost sticky top-0 z-20 -mx-4 -mt-[calc(1rem+env(safe-area-inset-top))] flex items-center justify-between border-b border-[var(--line)] px-4 pb-2 pt-[calc(0.5rem+env(safe-area-inset-top))]">
+        <button type="button" onClick={onBack} aria-label="Back" className="press card flex h-11 w-11 items-center justify-center !rounded-full">
+          <Icon d={ICONS.back} className="h-5 w-5 -translate-x-px" />
+        </button>
+        <p className="text-[14px] font-semibold">Sample audit</p>
+        <button
+          type="button"
+          onClick={onCamera}
+          className="press min-h-[44px] rounded-full bg-[var(--night)] px-4 text-[13px] font-semibold text-[var(--surface)]"
+        >
+          Scan mine
+        </button>
+      </header>
+
+      <section className="card rise p-5" aria-label="About this sample">
+        <h2 className={heading}>An example report</h2>
+        <p className={`mt-1 ${soft}`}>{noWidow("An illustrated face, not a real photo or your skin. Nothing here is saved.")}</p>
+        <div className="mt-4 flex items-center gap-4 max-[359px]:flex-col max-[359px]:gap-3">
+          <SampleFace />
+          <ul className="min-w-0 space-y-2.5">
+            {SAMPLE_MARKS.map(([color, text]) => (
+              <li key={text} className="flex items-center gap-2 text-[13px] font-semibold leading-snug">
+                <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: color }} aria-hidden="true" />
+                {text}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
+      <Hero entry={entry} photo={null} covered={false} />
+
+      {question && (
+        <section className="card p-5" aria-label="Refine your audit">
+          <h2 className={heading}>Refine Your Audit</h2>
+          <p className="mt-3 text-[15px] font-semibold leading-snug">{noWidow(question.question)}</p>
+          <ul className="mt-3 flex flex-wrap gap-2">
+            {question.options.map((option) => (
+              <li
+                key={option}
+                className="flex min-h-[40px] flex-1 items-center justify-center whitespace-nowrap rounded-full border border-dashed border-[var(--line)] px-4 text-[13px] text-[var(--taupe)]"
+              >
+                {option}
+              </li>
+            ))}
+          </ul>
+          <p className={`mt-3 ${soft}`}>{noWidow("After your own scan, one tap on an answer updates the score and routine.")}</p>
+        </section>
+      )}
+
+      <ReadNotes result={result} />
+      <ZoneExplorer result={result} />
+
+      <Protocol
+        result={result}
+        schedule={scheduleFor(entry)}
+        budget={entry.budget}
+        done={done}
+        streak={0}
+        planning={false}
+        reading={false}
+        failed={false}
+        onToggle={(key) => setDone((list) => (list.includes(key) ? list.filter((k) => k !== key) : [...list, key]))}
+        swapped=""
+        onUndo={() => {}}
+        note="This is a sample, so check-offs aren’t saved."
+      />
+
+      <ShareSection entry={entry} photo={null} sample />
+      <Deeper entry={entry} budget={SAMPLE_CONTEXT.budget} />
+
+      <section className="card p-5" aria-label="Scan your own">
+        <h2 className={heading}>Ready for yours?</h2>
+        <p className={`mt-1 ${soft}`}>Face a window and turn off beauty filters.</p>
+        <div className="mt-4 flex gap-2">
+          <button type="button" onClick={onCamera} className="btn btn-ink flex-1 !px-3 !text-[14.5px]">
+            <Icon d={ICONS.camera} />
+            Take Selfie & Scan
+          </button>
+          <button type="button" onClick={onLibrary} aria-label="Upload Photo" className="btn btn-soft !px-4 !text-[14.5px]">
+            <Icon d={ICONS.upload} />
+            <span className="max-[359px]:sr-only">Upload</span>
+          </button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -2672,6 +2886,7 @@ export default function Page() {
   const [error, setError] = useState("");
   const [memory, setMemory] = useState<SkinMemoryProfile>(emptyMemory);
   const [swap, setSwap] = useState<Swap | null>(null);
+  const [sample, setSample] = useState(false);
   const photos = useRef(new Map<string, Shot>());
   const cameraRef = useRef<HTMLInputElement>(null);
   const libraryRef = useRef<HTMLInputElement>(null);
@@ -2896,6 +3111,7 @@ export default function Page() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    setSample(false);
     const run = ++runRef.current;
     requestRef.current?.abort();
     setDraft(null);
@@ -2935,8 +3151,16 @@ export default function Page() {
     });
   }
 
+  function showSample(on: boolean) {
+    void morph(() => {
+      setSample(on);
+      window.scrollTo(0, 0);
+    });
+  }
+
   function go(next: View) {
     void morph(() => {
+      setSample(false);
       setOpen(null);
       setView(next);
       window.scrollTo(0, 0);
@@ -3049,7 +3273,12 @@ export default function Page() {
       message,
     });
     remember((current) => flagIrritant(current, irritant));
-    const ramp = { skinFeel: entry.skinFeel, routine: entry.routine, tolerated: memory.tolerated_actives };
+    const ramp = {
+      skinFeel: entry.skinFeel,
+      routine: entry.routine,
+      tolerated: memory.tolerated_actives,
+      tier: entry.result.tier,
+    };
     const before = { am: detailed(routines.am), pm: detailed(routines.pm), schedule: scheduleFor(entry) };
     amend({
       ...entry,
@@ -3127,7 +3356,13 @@ export default function Page() {
         className="mx-auto w-full max-w-[430px] pb-[calc(6.5rem+env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[calc(1rem+env(safe-area-inset-top))]"
         inert={covered}
       >
-        {open ? (
+        {sample ? (
+          <SampleAudit
+            onBack={() => showSample(false)}
+            onCamera={() => cameraRef.current?.click()}
+            onLibrary={() => libraryRef.current?.click()}
+          />
+        ) : open ? (
           <ResultView
             key={open.entry.id}
             entry={open.entry}
@@ -3169,6 +3404,7 @@ export default function Page() {
               onOpen={show}
               onCamera={() => cameraRef.current?.click()}
               onLibrary={() => libraryRef.current?.click()}
+              onSample={() => showSample(true)}
               error={error}
               onRetry={draft ? () => scan(draft) : undefined}
             />
