@@ -40,6 +40,7 @@ export type EnrichedPlan = {
   cautions: string[];
   compatibility_notes: string[];
   estimated_monthly_cost: CostEstimate;
+  weekly_schedule: WeeklySchedule;
 };
 
 export type IngredientId =
@@ -69,6 +70,7 @@ export type IngredientId =
   | "hypochlorous_acid"
   | "sulfur"
   | "caffeine"
+  | "copper_peptides"
   | "peptides"
   | "mineral_spf"
   | "chemical_spf"
@@ -244,7 +246,7 @@ export const INGREDIENT_DB: Record<IngredientId, Ingredient> = {
     window: "AM",
     ph: [2.5, 3.5],
     irritation: 3,
-    incompatible: [...RETINOIDS, "benzoyl_peroxide"],
+    incompatible: [...RETINOIDS, "benzoyl_peroxide", "copper_peptides"],
   }),
   niacinamide: entry("Niacinamide", /niacinamide|nicotinamide/i, {
     targets: ["oil", "redness", "barrier"],
@@ -264,6 +266,13 @@ export const INGREDIENT_DB: Record<IngredientId, Ingredient> = {
     incompatible: [...RETINOIDS],
   }),
   caffeine: entry("Caffeine", /caffeine/i, { targets: ["puffiness"], window: "AM" }),
+  copper_peptides: entry("Copper Peptides", /copper[- ]?(tri|oligo)?[- ]?peptides?|ghk[- ]?cu/i, {
+    targets: ["firmness", "barrier"],
+    ph: [5, 7],
+    pregnancySafe: false,
+    irritation: 2,
+    incompatible: ["ascorbic_acid"],
+  }),
   peptides: entry("Peptides", /peptide/i, { targets: ["firmness", "barrier"], ph: [5, 7] }),
   mineral_spf: entry("Mineral SPF", /zinc oxide|titanium dioxide|mineral (spf|sunscreen)/i, {
     families: ["uv"],
@@ -542,18 +551,18 @@ export const SUBSTITUTES = {
     "Gentle Resurfacing",
     "Toner",
     "Gluconolactone (PHA)",
-    "Two or three evenings a week",
+    "Swipe on, then moisturize",
     "A larger-molecule acid that exfoliates more gradually.",
-    "Swipe over dry skin two or three evenings a week, then moisturize.",
+    "Swipe over dry skin on the scheduled evenings, then moisturize.",
     "Stop if skin burns or peels.",
   ),
   azelaicCream: make(
     "Clarifying Treatment",
     "Gel Cream",
     "Azelaic Acid 10%",
-    "A thin layer every other evening",
+    "A thin layer on dry skin",
     "Helps with redness, marks and breakouts.",
-    "Apply a thin layer to dry skin every other evening and build up slowly.",
+    "Apply a thin layer to dry skin and build up slowly.",
     "Mild itching early on is common. Stop if it burns.",
   ),
   hypochlorousMist: make(
@@ -699,6 +708,104 @@ export function estimateMonthlyCost(am: readonly Step[], pm: readonly Step[], se
   };
 }
 
+/* -------------------------------------------------------- weekly cadence */
+
+/* Days run Monday = 0 to Sunday = 6. */
+export type Cadence = {
+  days: number[];
+  label: string;
+  /* The strong active that sets the pace, or null for an everyday step. */
+  active: string | null;
+  /* What to do on the other days: skip the step, or use a plain version of it. */
+  offDay: "rest" | "plain" | null;
+};
+export type WeeklySchedule = { am: Cadence[]; pm: Cadence[] };
+export type Ramp = { skinFeel?: string; routine?: string; tolerated?: readonly IngredientId[] };
+
+const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/* Separate day sets, so two strong actives start on different days. */
+const PATTERNS: Record<1 | 2 | 3, number[][]> = {
+  1: [[0, 3], [1, 4], [2, 5]],
+  2: [[0, 2, 4], [1, 3, 5], [2, 4, 6]],
+  3: [[0, 2, 4, 6], [1, 3, 5], [0, 2, 4]],
+};
+
+/* Retinoids, exfoliating acids and benzoyl peroxide always ramp. Beginners and sensitive skin
+   also ease into the milder actives that commonly sting. */
+function paced(ids: IngredientId[], careful: boolean): IngredientId | undefined {
+  const always = ids.find((id) => INGREDIENT_DB[id].families.some((f) => ["retinoid", "aha", "bha", "pha", "bpo"].includes(f)));
+  if (always) return always;
+  return careful ? ids.find((id) => id === "azelaic_acid" || id === "ascorbic_acid" || id === "sulfur") : undefined;
+}
+
+const dayList = (days: number[]) => {
+  const names = days.map((d) => DAY_NAMES[d]);
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} & ${names[names.length - 1]}` : names[0];
+};
+
+export function buildWeeklySchedule(
+  am: readonly Step[],
+  pm: readonly Step[],
+  ramp: Ramp = {},
+  previous?: { am: readonly Step[]; pm: readonly Step[]; schedule: WeeklySchedule },
+): WeeklySchedule {
+  const sensitive = ramp.skinFeel === "Sensitive";
+  const careful = sensitive || ramp.routine !== "Heavy";
+  const tolerated = new Set(ramp.tolerated ?? []);
+  const assigned = new Map<IngredientId, number[]>();
+
+  /* An active already on set days keeps them, so swapping one step never reshuffles the others. */
+  if (previous) {
+    const staying = new Set([...pm, ...am].map((step) => paced(idsOf(step), careful)));
+    for (const slot of ["pm", "am"] as const) {
+      previous[slot].forEach((step, i) => {
+        const id = paced(idsOf(step), careful);
+        const before = previous.schedule[slot][i];
+        if (id && staying.has(id) && before?.active && !assigned.has(id)) assigned.set(id, before.days);
+      });
+    }
+  }
+
+  /* Evening actives are placed first, so a retinoid gets the first pattern. */
+  for (const step of [...pm, ...am]) {
+    const id = paced(idsOf(step), careful);
+    if (!id || assigned.has(id)) continue;
+    const start = careful ? 1 : 2;
+    const level = (tolerated.has(id) && !sensitive ? start + 1 : start) as 1 | 2 | 3;
+    const options = PATTERNS[level];
+    const taken = new Set([...assigned.values()].map(String));
+    const free = options.findIndex((_, n) => !taken.has(String(options[(assigned.size + n) % options.length])));
+    assigned.set(id, options[(assigned.size + Math.max(0, free)) % options.length]);
+  }
+
+  const cadence = (step: Step, slot: Slot): Cadence => {
+    const id = paced(idsOf(step), careful);
+    const days = id ? assigned.get(id) : undefined;
+    if (!id || !days) return { days: [...EVERY_DAY], label: "Daily", active: null, offDay: null };
+    const category = categorize(step);
+    return {
+      days: [...days],
+      label: `${dayList(days)} ${slot === "am" ? "mornings" : "nights"}`,
+      active: id === "ascorbic_acid" ? "Vitamin C" : INGREDIENT_DB[id].name,
+      offDay: category === "cleanser" || category === "moisturizer" || category === "sunscreen" ? "plain" : "rest",
+    };
+  };
+
+  return { am: am.map((s) => cadence(s, "am")), pm: pm.map((s) => cadence(s, "pm")) };
+}
+
+/* A saved schedule is used only when it still lines up with the routine beside it. */
+export function isSchedule(value: unknown, am: number, pm: number): value is WeeklySchedule {
+  const s = value as WeeklySchedule | undefined;
+  const sound = (list: unknown, length: number) =>
+    Array.isArray(list) &&
+    list.length === length &&
+    list.every((c: Cadence) => Array.isArray(c?.days) && typeof c.label === "string");
+  return Boolean(s) && sound(s!.am, am) && sound(s!.pm, pm);
+}
+
 /* ------------------------------------------------------------- validator */
 
 const WHEN: Record<Slot, string> = { am: "morning", pm: "evening" };
@@ -729,7 +836,7 @@ const label = (step: Step) => {
 
 export function validateAndEnrichProtocol(
   plan: { am_routine: readonly Step[]; pm_routine: readonly Step[]; cautions?: readonly string[] },
-  options: Rules & { budget: Budget },
+  options: Rules & { budget: Budget; ramp?: Ramp },
 ): EnrichedPlan {
   const { filters, budget } = options;
   const rules: Rules = { filters, flagged: options.flagged ?? [], gentle: options.gentle, tier: options.tier };
@@ -872,7 +979,9 @@ export function validateAndEnrichProtocol(
   }
 
   /* 6. Verified notes about what was checked and what still needs care. */
-  const checks = ["No retinoid shares a morning or evening with an exfoliating acid or benzoyl peroxide."];
+  const checks = [
+    "No retinoid shares a morning or evening with an exfoliating acid or benzoyl peroxide, and L-ascorbic acid never shares one with copper peptides.",
+  ];
   for (const slot of ["am", "pm"] as const) {
     const ids = slots[slot].flatMap(idsOf);
     if (ids.includes("ascorbic_acid") && exfoliates(ids)) {
@@ -905,6 +1014,7 @@ export function validateAndEnrichProtocol(
     cautions,
     compatibility_notes: [...new Set([...notes, ...checks])],
     estimated_monthly_cost: estimateMonthlyCost(slots.am, slots.pm, budget),
+    weekly_schedule: buildWeeklySchedule(slots.am, slots.pm, options.ramp),
   };
 }
 
@@ -929,6 +1039,163 @@ export function findViolations(am: readonly Step[], pm: readonly Step[], rules: 
   if (!am.some((s) => categorize(s) === "sunscreen")) problems.push("am: no sunscreen");
   if (!pm.length) problems.push("pm: empty");
   return problems;
+}
+
+/* --------------------------------------------- what is, and isn't, a concern */
+
+export const FINDING_KINDS = [
+  "blemish",
+  "post_mark",
+  "congestion",
+  "diffuse_redness",
+  "uneven_tone",
+  "dryness",
+  "oiliness",
+  "lines",
+  "under_eye",
+  "shaving_irritation",
+  "freckle_or_mole",
+  "normal_texture",
+] as const;
+export type FindingKind = (typeof FINDING_KINDS)[number];
+export type Severity = "minor" | "moderate" | "severe";
+export type Finding = { zone: string; finding: string; severity: Severity; kind?: FindingKind; spot_count?: number };
+
+export type ZoneName = "forehead_tzone" | "cheeks_midface" | "jawline_chin" | "under_eye";
+export const ZONE_WORDS: Record<ZoneName, RegExp> = {
+  forehead_tzone: /forehead|t.?zone|nose|brow|temple/i,
+  cheeks_midface: /cheek|mid[- ]?face/i,
+  jawline_chin: /jaw|chin|mouth|lip|neck|beard|mustache/i,
+  under_eye: /eye/i,
+};
+
+/* What the photo itself could be doing to the picture, from the on-device measurement. */
+export type Conditions = { glare: boolean; warm: boolean; dim: boolean; blurry: boolean; uneven: boolean };
+
+export type Excluded = { finding: Finding; reason: "natural" | "glare" | "light" | "hidden"; note: string };
+
+const RAISED = /\b(raised|bumps?|pimples?|papules?|pustules?|whiteheads?|blackheads?|cysts?|inflamed)\b/i;
+const SPOTTY = /\b(spots?|dots?|breakouts?|blemish(es)?|marks?)\b/i;
+const DIFFUSE = /\b(diffuse|flush(ing|ed)?|rosy|rosiness|warmth|background|overall|generali[sz]ed)\b/i;
+const REDDISH = /\b(red|redness|pink|pinkness|flush(ing|ed)?|rosy|rosiness|warmth)\b/i;
+const FRECKLE = /\b(freckles?|freckling|ephelides|moles?|nevi|nevus|beauty marks?)\b/i;
+const NOT_FRECKLE = /\b(not|no|unlike|rather than|besides|beyond)\b[^,.;]{0,24}\b(freckl|moles?\b)/i;
+const NORMAL_PORES = /\b(sebaceous filaments?|filaments|(normal|visible|natural) pores|pores visible)\b/i;
+const CLOGGED = /\b(clogged|blackheads?|whiteheads?|congest\w*)\b/i;
+const STUBBLE = /\b(stubble|razor shadow|beard shadow|shaving shadow|hair follicles?)\b/i;
+const SHAVING_TROUBLE = /\b(bumps?|ingrown\w*|irritat\w*|razor burn|inflam\w*)\b/i;
+const FLAKING = /\b(flak\w*|scal(y|es|ing)|peel\w*|crack\w*)\b/i;
+
+/* The kind the words actually describe, when they disagree with the kind the model picked. */
+function reclassify(f: Finding): Finding {
+  const text = f.finding;
+  if (FRECKLE.test(text) && !NOT_FRECKLE.test(text)) return { ...f, kind: "freckle_or_mole" };
+  if (NORMAL_PORES.test(text) && !CLOGGED.test(text)) return { ...f, kind: "normal_texture" };
+  if (STUBBLE.test(text) && !SHAVING_TROUBLE.test(text)) return { ...f, kind: "normal_texture" };
+  const spotKind = !f.kind || f.kind === "blemish" || f.kind === "post_mark";
+  const diffuse = DIFFUSE.test(text) && REDDISH.test(text) && !RAISED.test(text);
+  const kind: FindingKind | undefined = spotKind && diffuse ? "diffuse_redness" : f.kind;
+  if (kind !== "diffuse_redness") return f;
+  const wording = SPOTTY.test(text) && !RAISED.test(text) ? "diffuse redness, not separate spots" : text;
+  return { ...f, kind, finding: wording, spot_count: 0 };
+}
+
+function exclusion(f: Finding, conditions: Conditions | null, hidden: readonly ZoneName[]): Excluded | null {
+  const where = f.zone.trim().toLowerCase() || "the face";
+  const out = (reason: Excluded["reason"], note: string): Excluded => ({ finding: f, reason, note });
+  if (f.kind === "freckle_or_mole") return out("natural", `freckles or moles on ${where}`);
+  if (f.kind === "normal_texture") return out("natural", `normal texture on ${where}`);
+  if (hidden.some((z) => ZONE_WORDS[z].test(f.zone))) return out("hidden", `${where}, not visible in frame`);
+  if (!conditions || f.severity !== "minor") return null;
+  if (conditions.glare && (f.kind === "dryness" || f.kind === "oiliness") && !FLAKING.test(f.finding)) {
+    return out("glare", `shine on ${where} that may be glare`);
+  }
+  if (conditions.warm && f.kind === "diffuse_redness") return out("light", `warm tone on ${where} under warm light`);
+  if ((conditions.dim || conditions.blurry) && (f.kind === "congestion" || f.kind === "uneven_tone") && !RAISED.test(f.finding)) {
+    return out("light", `faint texture on ${where} the photo can’t confirm`);
+  }
+  if (conditions.uneven && (f.kind === "uneven_tone" || f.kind === "under_eye")) {
+    return out("light", `shading on ${where} from one-sided light`);
+  }
+  return null;
+}
+
+/* Splits findings into what counts toward the score and what is skin being skin, or the camera. */
+export function differentiateFindings(
+  findings: readonly Finding[],
+  options: { conditions?: Conditions | null; hidden?: readonly ZoneName[] } = {},
+): { counted: Finding[]; excluded: Excluded[] } {
+  const counted: Finding[] = [];
+  const excluded: Excluded[] = [];
+  for (const raw of findings) {
+    const finding = reclassify(raw);
+    const out = exclusion(finding, options.conditions ?? null, options.hidden ?? []);
+    if (out) excluded.push(out);
+    else counted.push(finding);
+  }
+  return { counted, excluded };
+}
+
+export const TIER_BANDS: Record<Tier, readonly [number, number]> = {
+  clear: [90, 98],
+  mostly_clear: [80, 89],
+  mild: [65, 79],
+  moderate: [45, 64],
+  severe: [0, 44],
+};
+const TIER_ORDER: Tier[] = ["clear", "mostly_clear", "mild", "moderate", "severe"];
+const SEVERITY: Record<Severity, number> = { minor: 1, moderate: 2, severe: 3 };
+
+/* Keeps the tier and score consistent with what was actually counted, in both directions. */
+export function calibrateByFindings(tier: Tier, score: number, counted: readonly Finding[]): { tier: Tier; score: number } {
+  const worst = counted.reduce((max, f) => Math.max(max, SEVERITY[f.severity]), 0);
+  const spots = counted.reduce(
+    (sum, f) => sum + (f.kind === "blemish" || f.kind === "post_mark" ? Math.max(1, f.spot_count ?? 1) : 0),
+    0,
+  );
+  /* The harshest tier these findings can support, and the kindest. */
+  let harshest: Tier = "severe";
+  if (!counted.length) harshest = "clear";
+  else if (worst === 1 && counted.length <= 2 && spots <= 2) harshest = "mostly_clear";
+  else if (worst === 1) harshest = "mild";
+  else if (worst === 2 && counted.length < 4) harshest = "moderate";
+  let kindest: Tier = "clear";
+  if (worst === 3) kindest = "moderate";
+  else if (worst === 2) kindest = "mild";
+  else if (spots > 0) kindest = "mostly_clear";
+
+  const index = Math.max(TIER_ORDER.indexOf(kindest), Math.min(TIER_ORDER.indexOf(harshest), TIER_ORDER.indexOf(tier)));
+  const next = TIER_ORDER[index];
+  const [low, high] = TIER_BANDS[next];
+  return { tier: next, score: Math.min(high, Math.max(low, Math.round(score))) };
+}
+
+export type FollowUp = { question: string; options: string[] };
+
+/* Used when the model sends no question, so every new scan ends with exactly one. */
+export function followUpQuestion(counted: readonly Finding[], goal: string): FollowUp {
+  const found = (...kinds: FindingKind[]) => counted.find((f) => f.kind && kinds.includes(f.kind));
+  const on = (f: Finding) => (f.zone.trim() ? ` on your ${f.zone.trim().toLowerCase()}` : "");
+  const redness = found("diffuse_redness");
+  if (redness) {
+    return { question: `Does the redness${on(redness)} come and go, or stay most of the day?`, options: ["Comes and goes", "Stays all day", "Not sure"] };
+  }
+  const spot = found("blemish", "post_mark");
+  if (spot) {
+    return { question: `Is anything${on(spot)} raised or sore right now?`, options: ["Raised or sore", "Flat marks only", "Not sure"] };
+  }
+  const dry = found("dryness");
+  if (dry) {
+    return { question: `Can you feel real flaking${on(dry)}?`, options: ["Yes, flaking", "Feels smooth", "Not sure"] };
+  }
+  const clogged = found("congestion", "shaving_irritation");
+  if (clogged) {
+    return { question: `Can you feel bumps${on(clogged)}?`, options: ["Yes, bumpy", "Feels smooth", "Not sure"] };
+  }
+  if (goal === "Razor Bumps & Ingrowns") {
+    return { question: "Do bumps show up after you shave?", options: ["Often", "Rarely", "I don’t shave"] };
+  }
+  return { question: "Are you using a retinoid or exfoliating acid now?", options: ["Yes", "No", "Not sure"] };
 }
 
 /* ----------------------------------------------------------- skin memory */
