@@ -24,20 +24,24 @@ import {
   BUDGETS,
   MEMORY_KEY,
   buildMemoryContextSummary,
+  buildWeeklySchedule,
   emptyMemory,
   estimateMonthlyCost,
   flagIrritant,
   gentlerSubstitute,
   irritantFor,
   isFlagged,
+  isSchedule,
   loadSkinMemory,
   recordScan,
   recordUse,
   saveSkinMemory,
   unflagIrritant,
+  type Cadence,
   type CostEstimate,
   type Irritant,
   type SkinMemoryProfile,
+  type WeeklySchedule,
 } from "../lib/skin-engine";
 import { analyzeAndPreparePhoto, photoStatus, type PreparedPhoto } from "../lib/vision-prep";
 
@@ -56,6 +60,9 @@ type LegacyStep = { product: string; active: string; how: string };
 type StoredStep = Omit<Step, "usage"> & { usage?: string; swapped_from?: string };
 type AnyStep = StoredStep | LegacyStep;
 type ZoneKey = keyof ScanResult["zone_analysis"];
+/* "watch" is a zone whose only findings are minor. */
+type ZoneLook = ZoneStatus | "watch" | "neutral";
+type Tone = "good" | "mid" | "low";
 type StoredZone = Omit<Zone, "status"> & { status?: ZoneStatus };
 type Core = "headline" | "clarity_index" | "metrics" | "stop_doing" | "cautions" | "see_professional";
 type Dossier =
@@ -70,7 +77,8 @@ type Dossier =
   | "natural_features"
   | "photo_note"
   | "clarifying_questions"
-  | "compatibility_notes";
+  | "compatibility_notes"
+  | "weekly_schedule";
 type StoredResult = Pick<ScanResult, Core> &
   Partial<Pick<ScanResult, Dossier>> & {
     zone_analysis?: Record<ZoneKey, StoredZone>;
@@ -99,6 +107,7 @@ type Swap = {
   am: AnyStep[];
   pm: AnyStep[];
   notes: string[];
+  schedule?: WeeklySchedule;
   done: string[];
   irritant: Irritant;
   wasFlagged: boolean;
@@ -191,12 +200,20 @@ const ZONE_PATHS: Record<ZoneKey, string[]> = {
   ],
 };
 
-const STATUS_STYLE: Record<ZoneStatus | "neutral", { color: string; word: string }> = {
-  focus: { color: "var(--terra)", word: "Focus area" },
-  clear: { color: "var(--sage)", word: "Looks clear" },
-  hidden: { color: "var(--taupe)", word: "Not clearly visible" },
-  neutral: { color: "var(--taupe)", word: "Observed" },
+const STATUS_STYLE: Record<ZoneLook, { color: string; ink: string; word: string }> = {
+  focus: { color: "var(--terra)", ink: "var(--terra-ink)", word: "Focus area" },
+  watch: { color: "var(--amber)", ink: "var(--amber-ink)", word: "Worth watching" },
+  clear: { color: "var(--emerald)", ink: "var(--emerald)", word: "Looks clear" },
+  hidden: { color: "var(--taupe)", ink: "var(--taupe)", word: "Not scored" },
+  neutral: { color: "var(--taupe)", ink: "var(--taupe)", word: "Observed" },
 };
+
+/* Three tones everywhere: emerald is healthy, amber wants watching, terracotta needs work. */
+const TONE_INK: Record<Tone, string> = { good: "var(--emerald)", mid: "var(--amber-ink)", low: "var(--terra-ink)" };
+const TONE_LIGHT: Record<Tone, string> = { good: "var(--emerald-light)", mid: "var(--amber-light)", low: "var(--terra-light)" };
+const TONE_WORD: Record<Tone, string> = { good: "on track", mid: "worth watching", low: "focus area" };
+
+const DAY_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] as const;
 
 const PHASES = [
   ["days_1_7", "Days 1–7", "Reset & Barrier Prep", "Settle In"],
@@ -373,9 +390,14 @@ const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1
 
 const firstSentence = (text: string) => text.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? text;
 
-const onTrack = (score: number, isRisk: boolean) => (isRisk ? score <= 25 : score >= 75);
+const toneOfScore = (score: number): Tone => (score >= 80 ? "good" : score >= 65 ? "mid" : "low");
 
-const scoreTone = (score: number) => (score >= 80 ? "var(--sage)" : "var(--terra)");
+/* A risk metric reads the other way round: lower is better. */
+const toneOfMetric = (score: number, isRisk: boolean): Tone =>
+  isRisk ? (score <= 25 ? "good" : score <= 45 ? "mid" : "low") : score >= 75 ? "good" : score >= 55 ? "mid" : "low";
+
+/* Monday is 0, the same numbering as the weekly schedule. */
+const weekdayIndex = (date: Date) => (date.getDay() + 6) % 7;
 
 const vars = (values: Record<string, string | number>) => values as CSSProperties;
 
@@ -383,6 +405,16 @@ function tierOf(result: StoredResult): Tier {
   if (result.tier) return result.tier;
   const score = result.clarity_index;
   return score >= 90 ? "clear" : score >= 80 ? "mostly_clear" : score >= 65 ? "mild" : score >= 45 ? "moderate" : "severe";
+}
+
+/* The saved schedule, or one worked out from the routine. Early scans had plain daily steps. */
+function scheduleFor(entry: Entry): WeeklySchedule {
+  const { result } = entry;
+  const am = detailed(result.am_routine);
+  const pm = detailed(result.pm_routine);
+  if (am.length !== result.am_routine.length || pm.length !== result.pm_routine.length) return { am: [], pm: [] };
+  if (isSchedule(result.weekly_schedule, am.length, pm.length)) return result.weekly_schedule;
+  return buildWeeklySchedule(am, pm, { skinFeel: entry.skinFeel, routine: entry.routine });
 }
 
 function topFocus(result: StoredResult): string {
@@ -404,6 +436,14 @@ function zoneStatus(result: StoredResult, key: ZoneKey): ZoneStatus | "neutral" 
   return result.concerns.some((c) => words.test(c.zone)) ? "focus" : "clear";
 }
 
+function zoneLook(result: StoredResult, key: ZoneKey): ZoneLook {
+  const status = zoneStatus(result, key);
+  if (status !== "focus") return status;
+  const words = ZONES.find(([id]) => id === key)![2];
+  const here = (result.concerns ?? []).filter((c) => words.test(c.zone));
+  return here.length > 0 && here.every((c) => c.severity === "minor") ? "watch" : "focus";
+}
+
 async function morph(update: () => void): Promise<void> {
   const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (still || typeof document.startViewTransition !== "function") {
@@ -420,20 +460,23 @@ async function morph(update: () => void): Promise<void> {
 
 const INK = {
   canvas: "#FAF8F5",
-  surface: "#FFFFFF",
-  well: "#EFECE6",
-  line: "#E3DED6",
-  ink: "#1C1917",
-  taupe: "#625A53",
-  sage: "#2D5A43",
-  terra: "#B4533C",
-  navy: "#1D2A44",
-  onNavy: "#FFFFFF",
-  onNavySoft: "#C3CBDC",
-  navyTrack: "#34415C",
-  sageLight: "#B4D3BC",
-  terraLight: "#F0A58E",
-  oliveLight: "#C9D08F",
+  surface: "#FFFDF9",
+  well: "#F1ECE4",
+  line: "#E6DFD4",
+  ink: "#141923",
+  taupe: "#5F5952",
+  onNight: "#FFFDF9",
+  onNightSoft: "#C3C8D4",
+  nightTrack: "#2E3546",
+  good: "#1F513F",
+  mid: "#B87333",
+  low: "#B84A39",
+  goodInk: "#1F513F",
+  midInk: "#8A531F",
+  lowInk: "#9C3A2B",
+  goodLight: "#A9D3BD",
+  midLight: "#E9B77F",
+  lowLight: "#F0A08F",
 };
 
 function wrap(ctx: CanvasRenderingContext2D, text: string, width: number, maxLines: number) {
@@ -500,26 +543,23 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
     ctx.textAlign = align;
     ctx.fillText(value, x, y);
   };
-  const paragraph = (value: string, x: number, y: number, font: string, align: CanvasTextAlign) => {
-    ctx.font = font;
-    wrap(ctx, value, 920, 2).forEach((line, i) => text(line, x, y + i * 62, font, INK.ink, align));
-  };
   const { result } = entry;
-  const onNavy = result.clarity_index >= 80 ? INK.sageLight : INK.terraLight;
-  const tone = result.clarity_index >= 80 ? INK.sage : INK.terra;
+  const level = toneOfScore(result.clarity_index);
+  const light = { good: INK.goodLight, mid: INK.midLight, low: INK.lowLight }[level];
+  const accent = { good: INK.goodInk, mid: INK.midInk, low: INK.lowInk }[level];
   const heading = (value: string, x: number, y: number, align: CanvasTextAlign) => {
     ctx.font = `400 50px ${serif}`;
-    wrap(ctx, value, 880, 2).forEach((line, i) => text(line, x, y + i * 60, `400 50px ${serif}`, INK.onNavy, align));
+    wrap(ctx, value, 880, 2).forEach((line, i) => text(line, x, y + i * 60, `400 50px ${serif}`, INK.onNight, align));
   };
   const ring = (cx: number, cy: number, r: number) => {
     ctx.lineCap = "round";
     ctx.lineWidth = 18;
-    ctx.strokeStyle = INK.navyTrack;
+    ctx.strokeStyle = INK.nightTrack;
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.stroke();
     if (result.clarity_index > 0) {
-      ctx.strokeStyle = onNavy;
+      ctx.strokeStyle = light;
       ctx.beginPath();
       ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * result.clarity_index) / 100);
       ctx.stroke();
@@ -529,12 +569,12 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
   ctx.fillStyle = INK.canvas;
   ctx.fillRect(0, 0, 1080, 1350);
   rounded(ctx, 40, 40, 1000, 850, 56);
-  ctx.fillStyle = INK.navy;
+  ctx.fillStyle = INK.ink;
   ctx.fill();
 
-  text("clearprotocol", 96, 130, `400 50px ${serif}`, INK.onNavy);
-  text(longDate(entry.date), 984, 128, `400 28px ${sans}`, INK.onNavySoft, "right");
-  ctx.fillStyle = INK.oliveLight;
+  text("clearprotocol", 96, 130, `400 50px ${serif}`, INK.onNight);
+  text(longDate(entry.date), 984, 128, `400 28px ${sans}`, INK.onNightSoft, "right");
+  ctx.fillStyle = INK.midLight;
   rounded(ctx, 96, 156, 72, 6, 3);
   ctx.fill();
 
@@ -549,15 +589,15 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
     ctx.drawImage(image, box.x + (box.w - w) / 2, box.y + (box.h - h) / 2, w, h);
     ctx.restore();
     ring(762, 402, 158);
-    text(String(result.clarity_index), 762, 446, `400 134px ${serif}`, INK.onNavy, "center");
-    text("Clarity Index", 762, 624, `500 30px ${sans}`, INK.onNavySoft, "center");
-    text(TIER_LABEL[tierOf(result)], 762, 686, `400 40px ${serif}`, onNavy, "center");
+    text(String(result.clarity_index), 762, 446, `400 134px ${serif}`, INK.onNight, "center");
+    text("Clarity Index", 762, 624, `500 30px ${sans}`, INK.onNightSoft, "center");
+    text(TIER_LABEL[tierOf(result)], 762, 686, `400 40px ${serif}`, light, "center");
     heading(result.headline, 96, 794, "left");
   } else {
     ring(540, 410, 184);
-    text(String(result.clarity_index), 540, 446, `400 166px ${serif}`, INK.onNavy, "center");
-    text("Clarity Index", 540, 512, `500 28px ${sans}`, INK.onNavySoft, "center");
-    text(TIER_LABEL[tierOf(result)], 540, 674, `400 38px ${serif}`, onNavy, "center");
+    text(String(result.clarity_index), 540, 446, `400 166px ${serif}`, INK.onNight, "center");
+    text("Clarity Index", 540, 512, `500 28px ${sans}`, INK.onNightSoft, "center");
+    text(TIER_LABEL[tierOf(result)], 540, 674, `400 38px ${serif}`, light, "center");
     heading(result.headline, 540, 752, "center");
   }
 
@@ -569,7 +609,7 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
     ctx.fillStyle = INK.well;
     rounded(ctx, 80, y + 12, 920, 10, 5);
     ctx.fill();
-    ctx.fillStyle = onTrack(score, isRisk) ? INK.sage : INK.terra;
+    ctx.fillStyle = INK[toneOfMetric(score, isRisk)];
     rounded(ctx, 80, y + 12, Math.max(10, 9.2 * score), 10, 5);
     ctx.fill();
   });
@@ -583,7 +623,7 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
   ctx.font = `400 28px ${sans}`;
   const focus = wrap(ctx, topFocus(result), 852, 2);
   const nudge = focus.length === 1 ? 17 : 0;
-  text("Top focus", 114, 1215 + nudge, `600 24px ${sans}`, tone);
+  text("Top focus", 114, 1215 + nudge, `600 24px ${sans}`, accent);
   focus.forEach((line, i) => text(line, 114, 1252 + nudge + i * 34, `400 28px ${sans}`));
 
   text("AI cosmetic estimate from one photo. Not medical advice.", 540, 1330, `400 22px ${sans}`, INK.taupe, "center");
@@ -649,8 +689,8 @@ const overline = "text-[13px] font-semibold text-[var(--taupe)]";
 const soft = "text-[14px] leading-relaxed text-[var(--taupe)]";
 const heading = "display text-[26px]";
 
-/* Sits on the navy score card, so it uses the light accents. */
-function CountingRing({ score }: { score: number }) {
+/* Sits on the midnight cards, so it uses the light accents. */
+function CountingRing({ score, size = 184 }: { score: number; size?: number }) {
   const [value, setValue] = useState(0);
   const length = 2 * Math.PI * 54;
 
@@ -669,25 +709,29 @@ function CountingRing({ score }: { score: number }) {
   }, [score]);
 
   return (
-    <div role="img" aria-label={`Clarity Index ${score} out of 100`} className="relative h-[184px] w-[184px]">
+    <div role="img" aria-label={`Clarity Index ${score} out of 100`} className="relative shrink-0" style={{ width: size, height: size }}>
       <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90" aria-hidden="true">
-        <circle cx="60" cy="60" r="54" fill="none" strokeWidth="5" style={{ stroke: "var(--navy-track)" }} />
+        <circle cx="60" cy="60" r="54" fill="none" strokeWidth="6" style={{ stroke: "var(--night-track)" }} />
         <circle
           cx="60"
           cy="60"
           r="54"
           fill="none"
-          strokeWidth="5"
+          strokeWidth="6"
           strokeLinecap="round"
           strokeDasharray={length}
           strokeDashoffset={length * (1 - value / 100)}
           opacity={value > 0 ? 1 : 0}
-          style={{ stroke: score >= 80 ? "var(--sage-light)" : "var(--terra-light)" }}
+          style={{ stroke: TONE_LIGHT[toneOfScore(score)] }}
         />
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center" aria-hidden="true">
-        <span className="display text-[64px]">{Math.round(value)}</span>
-        <span className="text-[12px] text-[var(--on-navy-soft)]">Clarity Index</span>
+        <span className="display" style={{ fontSize: Math.round(size * 0.35) }}>
+          {Math.round(value)}
+        </span>
+        <span className="text-[var(--on-night-soft)]" style={{ fontSize: Math.max(10.5, Math.round(size * 0.066)) }}>
+          Clarity Index
+        </span>
       </div>
     </div>
   );
@@ -714,7 +758,7 @@ function Segmented<T extends string>({
     >
       <span
         aria-hidden="true"
-        className="thumb absolute bottom-1 left-1 top-1 rounded-xl bg-[var(--navy)] shadow-[0_2px_8px_rgba(29,42,68,0.28)]"
+        className="thumb absolute bottom-1 left-1 top-1 rounded-xl bg-[var(--night)] shadow-[0_2px_8px_rgba(20,25,35,0.28)]"
         style={{ width: `calc((100% - 0.5rem) / ${options.length})`, transform: `translateX(${index * 100}%)` }}
       />
       {options.map(([id, name]) => (
@@ -752,7 +796,7 @@ function Field({ title, children }: { title: string; children: string }) {
   if (!children) return null;
   return (
     <div>
-      <h4 className="text-[12px] font-semibold text-[var(--sage)]">{title}</h4>
+      <h4 className="text-[12px] font-semibold text-[var(--emerald)]">{title}</h4>
       <p className={`mt-0.5 ${soft}`}>{noWidow(children)}</p>
     </div>
   );
@@ -849,7 +893,7 @@ function ReviewScreen({
           <span
             aria-hidden="true"
             className="h-2.5 w-2.5 shrink-0 rounded-full"
-            style={{ background: tone === "good" ? "var(--sage)" : tone === "note" ? "var(--olive)" : "var(--terra)" }}
+            style={{ background: tone === "good" ? "var(--emerald)" : tone === "note" ? "var(--amber)" : "var(--terra)" }}
           />
           {label}
         </p>
@@ -857,7 +901,7 @@ function ReviewScreen({
       <p className={`mt-4 text-center ${soft}`}>{noWidow(draft.telemetry.userHint)}</p>
       {auto && (
         <div className="mx-auto mt-3 h-1 w-full max-w-[180px] overflow-hidden rounded-full bg-[var(--well)]" aria-hidden="true">
-          <div className="countdown h-full w-full rounded-full bg-[var(--olive)]" style={vars({ "--ms": `${AUTO_START_MS}ms` })} />
+          <div className="countdown h-full w-full rounded-full bg-[var(--emerald)]" style={vars({ "--ms": `${AUTO_START_MS}ms` })} />
         </div>
       )}
       <p className="mt-2 text-center text-[12px] text-[var(--taupe)]">
@@ -868,7 +912,7 @@ function ReviewScreen({
         )}
       </p>
       <div className="mt-auto space-y-2 pt-4">
-        <button type="button" onClick={pause ? again : onAnalyze} className="btn btn-navy w-full">
+        <button type="button" onClick={pause ? again : onAnalyze} className="btn btn-ink w-full">
           {pause ? retake : "Analyze Now"}
         </button>
         <button type="button" onClick={pause ? onAnalyze : again} className="btn btn-soft w-full">
@@ -915,7 +959,7 @@ function ScanScreen({ shot, onCancel }: { shot: Shot | null; onCancel: () => voi
         {steps[step]}
       </p>
       <div className="mt-4 h-1 w-full max-w-[220px] overflow-hidden rounded-full bg-white/70" aria-hidden="true">
-        <div className="h-full w-full origin-left rounded-full bg-[var(--navy)]" style={{ transform: `scaleX(${progress})` }} />
+        <div className="h-full w-full origin-left rounded-full bg-[var(--night)]" style={{ transform: `scaleX(${progress})` }} />
       </div>
     </div>
   );
@@ -948,8 +992,8 @@ function Week({ log }: { log: Log }) {
               {name}
             </span>
             <svg viewBox="0 0 24 24" className="h-7 w-7" role="img" aria-label={`${full}: morning ${day?.am ? "done" : "not done"}, evening ${day?.pm ? "done" : "not done"}`}>
-              <path d="M2 11.25a10 10 0 0 1 20 0z" style={{ fill: day?.am ? "var(--sage)" : "var(--well)" }} />
-              <path d="M2 12.75a10 10 0 0 0 20 0z" style={{ fill: day?.pm ? "var(--sage)" : "var(--well)" }} />
+              <path d="M2 11.25a10 10 0 0 1 20 0z" style={{ fill: day?.am ? "var(--emerald)" : "var(--well)" }} />
+              <path d="M2 12.75a10 10 0 0 0 20 0z" style={{ fill: day?.pm ? "var(--emerald)" : "var(--well)" }} />
             </svg>
           </li>
         );
@@ -958,48 +1002,277 @@ function Week({ log }: { log: Log }) {
   );
 }
 
-function StreakPill({ history, log, onOpen }: { history: Entry[]; log: Log; onOpen: (e: Entry) => void }) {
+const ZONE_READS: Record<ZoneKey, string> = {
+  forehead_tzone: "Shine, congestion and fine lines. Window glare isn’t read as flaking.",
+  cheeks_midface: "Redness, marks and texture. A natural flush isn’t counted as spots.",
+  jawline_chin: "Breakouts and shaving irritation. Stubble isn’t counted as congestion.",
+  under_eye: "Puffiness and shadow. The lighting is allowed for first.",
+};
+
+/* Before the first scan the hero is a working preview: tap a zone to see what gets read. */
+function ZonePreview() {
+  const [zone, setZone] = useState<ZoneKey>("cheeks_midface");
+  const name = ZONES.find(([key]) => key === zone)![1];
+  const looks = Object.fromEntries(ZONES.map(([key]) => [key, "neutral"])) as Record<ZoneKey, ZoneLook>;
+  return (
+    <>
+      <div className="mt-3 flex items-center gap-3">
+        <FaceMap looks={looks} selected={zone} onSelect={setZone} night />
+        <div key={zone} className="enter min-h-[96px] flex-1" aria-live="polite">
+          <p className="text-[15px] font-semibold text-[var(--amber-light)]">{name}</p>
+          <p className="mt-1 text-[13px] leading-relaxed text-[var(--on-night-soft)]">{noWidow(ZONE_READS[zone])}</p>
+        </div>
+      </div>
+      <div className="mt-3 grid grid-cols-4 gap-1" role="group" aria-label="What gets read">
+        {ZONES.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={key === zone}
+            onClick={() => setZone(key)}
+            className={`press min-h-[44px] rounded-full px-1 text-[12px] font-semibold ${
+              key === zone ? "bg-white/[0.14] text-white" : "text-[var(--on-night-soft)]"
+            }`}
+          >
+            <span className="whitespace-nowrap">{label}</span>
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+/* Today's strong actives from the latest routine, in one line. */
+function todayPlan(entry: Entry): string {
+  const { am, pm } = scheduleFor(entry);
+  if (!am.length && !pm.length) return "";
+  const day = weekdayIndex(new Date());
+  const names = (list: Cadence[]) => [...new Set(list.flatMap((c) => (c.active && c.days.includes(day) ? [c.active] : [])))];
+  const morning = names(am);
+  const evening = names(pm);
+  if (evening.length) return `Tonight: ${evening.join(" and ")}`;
+  if (morning.length) return `This morning: ${morning.join(" and ")}`;
+  return "Today: gentle care, no strong actives";
+}
+
+function HomeHero({
+  history,
+  log,
+  onOpen,
+  onCamera,
+  onLibrary,
+  error,
+  onRetry,
+}: {
+  history: Entry[];
+  log: Log;
+  onOpen: (e: Entry) => void;
+  onCamera: () => void;
+  onLibrary: () => void;
+  error: string;
+  onRetry?: () => void;
+}) {
   const latest = history[0];
-  const comparable = history.filter((e) => e.scale === latest.scale);
+  const comparable = latest ? history.filter((e) => e.scale === latest.scale) : [];
   const baseline = comparable[comparable.length - 1];
-  const delta = baseline.id !== latest.id ? latest.result.clarity_index - baseline.result.clarity_index : null;
+  const delta = latest && baseline.id !== latest.id ? latest.result.clarity_index - baseline.result.clarity_index : null;
   const streak = streakOf(log);
+  const plan = latest ? todayPlan(latest) : "";
   const progress =
     delta === null
       ? comparable.length < history.length
         ? "New scoring baseline"
         : "Your baseline"
       : delta === 0
-        ? "Level with baseline"
-        : `${delta > 0 ? "Up" : "Down"} ${Math.abs(delta)} from baseline`;
+        ? "Level with first scan"
+        : `${delta > 0 ? "Up" : "Down"} ${Math.abs(delta)} since first scan`;
 
   return (
-    <button
-      type="button"
-      onClick={() => onOpen(latest)}
-      className="card press rise flex min-h-[64px] w-full items-center gap-3 !rounded-full p-2 pr-4 text-left"
-      style={vars({ "--i": 1 })}
-      aria-label={`${streak ? `${streak}-day streak` : "No streak yet"}. Clarity Index ${latest.result.clarity_index}, ${progress}. Open your latest scan.`}
-    >
-      <span className="display flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--navy)] text-[20px] text-[var(--surface)]">
-        {latest.result.clarity_index}
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-semibold tabular-nums">{progress}</span>
-        <span className="block text-[12px] text-[var(--taupe)]">Last scan {shortDate(latest.date)}</span>
-      </span>
-      <span
-        className={`shrink-0 rounded-full px-3 py-1.5 text-[12px] font-semibold tabular-nums ${
-          streak ? "bg-[var(--olive-wash)] text-[var(--olive)]" : "bg-[var(--well)] text-[var(--taupe)]"
-        }`}
-      >
-        {streak ? `${streak}-day streak` : "No streak yet"}
-      </span>
-    </button>
+    <section className="card-night rise p-5" style={vars({ "--i": 1 })} aria-label="Your skin journey">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-[13px] font-semibold text-[var(--on-night-soft)]">
+          {latest ? `Latest scan, ${shortDate(latest.date)}` : "Your first scan"}
+        </p>
+        <p
+          className={`shrink-0 rounded-full px-3 py-1.5 text-[12px] font-semibold tabular-nums ${
+            streak ? "bg-[var(--amber-light)] text-[var(--night)]" : "bg-white/10 text-[var(--on-night-soft)]"
+          }`}
+        >
+          {streak ? `${streak}-day streak` : "No streak yet"}
+        </p>
+      </div>
+
+      {latest ? (
+        <>
+          <h1 className="sr-only">Know your skin, over time.</h1>
+          <button
+            type="button"
+            onClick={() => onOpen(latest)}
+            aria-label={`Clarity Index ${latest.result.clarity_index}, ${progress}. Open your latest scan.`}
+            className="press mt-3 flex w-full items-center gap-4 text-left"
+          >
+            <CountingRing score={latest.result.clarity_index} size={124} />
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] font-semibold" style={{ color: TONE_LIGHT[toneOfScore(latest.result.clarity_index)] }}>
+                {TIER_LABEL[tierOf(latest.result)]}
+              </span>
+              <span className="display mt-1 line-clamp-3 text-[21px] max-[359px]:text-[17px]">{latest.result.headline}</span>
+              <span className="mt-2 inline-block rounded-full bg-white/10 px-2.5 py-1 text-[12px] font-semibold tabular-nums">
+                {progress}
+              </span>
+            </span>
+          </button>
+          {plan && (
+            <p className="mt-4 rounded-2xl bg-white/[0.07] px-3.5 py-3 text-[13px] font-semibold leading-snug">{plan}</p>
+          )}
+        </>
+      ) : (
+        <>
+          <h1 className="display mt-3 text-[32px]">Know your skin, over&nbsp;time.</h1>
+          <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--on-night-soft)]">
+            {noWidow("One photo gives you a Clarity Index and a routine for morning and evening.")}
+          </p>
+          <ZonePreview />
+        </>
+      )}
+
+      {error && (
+        <div role="alert" className="mt-4 rounded-2xl bg-[var(--terra-wash)] px-4 py-3 text-[14px] text-[var(--terra-ink)]">
+          <p>{noWidow(error)}</p>
+          {onRetry && (
+            <button type="button" onClick={onRetry} className="press min-h-[44px] font-semibold underline">
+              Retry this photo
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="mt-4 flex gap-2">
+        <button type="button" onClick={onCamera} className="btn btn-ivory flex-1 !px-3 !text-[14.5px]">
+          <Icon d={ICONS.camera} />
+          Take Selfie & Scan
+        </button>
+        <button type="button" onClick={onLibrary} aria-label="Upload Photo" className="btn btn-ghost !px-4 !text-[14.5px]">
+          <Icon d={ICONS.upload} />
+          <span className="max-[359px]:sr-only">Upload</span>
+        </button>
+      </div>
+    </section>
   );
 }
 
-function FilterPanel({
+function GoalBar({ value, onChange }: { value: Goal; onChange: (goal: Goal) => void }) {
+  const rail = useRef<HTMLDivElement>(null);
+  /* Brings the chosen goal into view without moving the page. */
+  useEffect(() => {
+    const track = rail.current;
+    const chip = track?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (!track || !chip) return;
+    const left = chip.offsetLeft - 16;
+    const visible = chip.offsetLeft >= track.scrollLeft && chip.offsetLeft + chip.offsetWidth <= track.scrollLeft + track.clientWidth;
+    if (!visible) track.scrollTo({ left });
+  }, [value]);
+
+  return (
+    <section className="rise" style={vars({ "--i": 2 })} aria-label="Main goal">
+      <h2 className={`${overline} mb-1.5 px-1`}>Main goal</h2>
+      <div ref={rail} className="no-scrollbar relative -mx-4 flex snap-x scroll-px-4 gap-2 overflow-x-auto px-4 py-1">
+        {GOALS.map((goal) => (
+          <button
+            key={goal}
+            type="button"
+            aria-pressed={value === goal}
+            onClick={() => onChange(goal)}
+            className={`press min-h-[44px] shrink-0 snap-start whitespace-nowrap rounded-full border px-4 text-[13px] font-semibold ${
+              value === goal
+                ? "border-[var(--night)] bg-[var(--night)] text-[var(--surface)]"
+                : "border-[var(--line)] bg-[var(--surface)]"
+            }`}
+          >
+            {goal}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/* Everything that rarely changes sits behind one summary row. */
+function ProfileRow({
+  context,
+  harsh,
+  onChoose,
+  onForget,
+}: {
+  context: Context;
+  harsh: Irritant[];
+  onChoose: (patch: Partial<Context>) => void;
+  onForget: (key: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const count = context.filters.length;
+  const summary = [
+    context.skinFeel,
+    context.routine === "None" ? "No routine" : context.routine,
+    context.budget,
+    `${count}\u00a0${count === 1 ? "Allergen" : "Allergens"}`,
+  ];
+
+  return (
+    <section className="card rise overflow-hidden" style={vars({ "--i": 3 })} aria-label="Skin profile">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
+        aria-controls="profile-panel"
+        className="press flex min-h-[64px] w-full items-center gap-3 px-4 py-2.5 text-left"
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block text-[12px] text-[var(--taupe)]">Skin profile, budget and allergens</span>
+          <span className="block text-[14px] font-semibold leading-snug">{summary.join(" · ")}</span>
+        </span>
+        <Icon d={ICONS.down} className={`thumb h-4 w-4 shrink-0 text-[var(--taupe)] ${open ? "rotate-180" : ""}`} />
+      </button>
+
+      <div id="profile-panel" className="expander" data-open={open}>
+        <div inert={!open}>
+          <div className="space-y-4 border-t border-[var(--line)] p-4">
+            <div>
+              <p className={`${overline} mb-2`}>Skin feel</p>
+              <Segmented<SkinFeel> label="Skin feel" options={same(FEELS)} value={context.skinFeel} onChange={(skinFeel) => onChoose({ skinFeel })} />
+            </div>
+            <div>
+              <p className={`${overline} mb-2`}>Routine level</p>
+              <Segmented<Routine>
+                label="Routine level"
+                options={[
+                  ["None", "No routine"],
+                  ["Basic", "Basic"],
+                  ["Heavy", "Heavy"],
+                ]}
+                value={context.routine}
+                onChange={(routine) => onChoose({ routine })}
+              />
+            </div>
+            <div>
+              <p className={`${overline} mb-2`}>Budget</p>
+              <Segmented<Budget> label="Budget" options={same(BUDGETS)} value={context.budget} onChange={(budget) => onChoose({ budget })} />
+              <p className="mt-2 text-[12px] text-[var(--taupe)]">{BUDGET_HINTS[context.budget]}</p>
+            </div>
+            <FilterList
+              selected={context.filters}
+              harsh={harsh}
+              onChange={(filters) => onChoose({ filters })}
+              onForget={onForget}
+            />
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function FilterList({
   selected,
   harsh,
   onChange,
@@ -1010,22 +1283,20 @@ function FilterPanel({
   onChange: (f: Filter[]) => void;
   onForget: (key: string) => void;
 }) {
-  const title = selected.length
-    ? `Allergens & Safety Filters (${selected.length} on)`
-    : "Allergens & Safety Filters";
   return (
-    <Disclosure title={title}>
-      <ul className="divide-y divide-[var(--line)]">
+    <fieldset>
+      <legend className={overline}>Allergens & safety filters</legend>
+      <ul className="mt-1 divide-y divide-[var(--line)]">
         {FILTERS.map(([id, hint]) => (
           <li key={id}>
-            <label className="flex min-h-[58px] cursor-pointer items-center gap-3 py-2">
+            <label className="flex min-h-[56px] cursor-pointer items-center gap-3 py-2">
               <input
                 type="checkbox"
                 checked={selected.includes(id)}
                 onChange={() =>
                   onChange(selected.includes(id) ? selected.filter((f) => f !== id) : [...selected, id])
                 }
-                className="h-5 w-5 shrink-0 accent-[var(--navy)]"
+                className="h-5 w-5 shrink-0 accent-[var(--night)]"
               />
               <span>
                 <span className="block text-[14px] font-semibold">{id}</span>
@@ -1055,10 +1326,10 @@ function FilterPanel({
           </div>
         </div>
       )}
-      <p className="border-t border-[var(--line)] py-3 text-[12px] text-[var(--taupe)]">
+      <p className="border-t border-[var(--line)] pt-3 text-[12px] text-[var(--taupe)]">
         {noWidow("Routine steps are checked by ingredient name. Read each product’s full ingredient list too.")}
       </p>
-    </Disclosure>
+    </fieldset>
   );
 }
 
@@ -1088,8 +1359,8 @@ function Trend({ history }: { history: Entry[] }) {
       >
         <defs>
           <linearGradient id="trend-fill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" style={{ stopColor: "var(--sage)", stopOpacity: 0.18 }} />
-            <stop offset="1" style={{ stopColor: "var(--sage)", stopOpacity: 0 }} />
+            <stop offset="0" style={{ stopColor: "var(--emerald)", stopOpacity: 0.18 }} />
+            <stop offset="1" style={{ stopColor: "var(--emerald)", stopOpacity: 0 }} />
           </linearGradient>
         </defs>
         {[high, low].map((v) => (
@@ -1104,11 +1375,11 @@ function Trend({ history }: { history: Entry[] }) {
           <>
             <line x1="30" x2="310" y1={y(scores[0])} y2={y(scores[0])} strokeDasharray="3 4" style={{ stroke: "var(--taupe)" }} opacity="0.5" />
             <path d={`${line} L${x(last)} 100 L${x(0)} 100 Z`} fill="url(#trend-fill)" />
-            <path d={line} fill="none" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" style={{ stroke: "var(--sage)" }} />
+            <path d={line} fill="none" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" style={{ stroke: "var(--emerald)" }} />
           </>
         )}
         {scores.map((s, i) => (
-          <circle key={series[i].id} cx={x(i)} cy={y(s)} r={i === last ? 4.5 : 2.75} strokeWidth="2" style={{ fill: i === last ? "var(--sage)" : "var(--surface)", stroke: "var(--sage)" }} />
+          <circle key={series[i].id} cx={x(i)} cy={y(s)} r={i === last ? 4.5 : 2.75} strokeWidth="2" style={{ fill: i === last ? "var(--emerald)" : "var(--surface)", stroke: "var(--emerald)" }} />
         ))}
         <text x={x(last)} y={y(scores[last]) - 9} textAnchor="end" fontSize="12" fontWeight="600" style={{ fill: "var(--ink)" }}>
           {scores[last]}
@@ -1175,7 +1446,7 @@ function CompareView({
         {[older, newer].map((entry, i) => (
           <button key={entry.id} type="button" onClick={() => onOpen(entry)} className="card press rise flex flex-col p-4 text-left" style={vars({ "--i": i })}>
             <span className="text-[12px] font-semibold text-[var(--taupe)]">{stamp(entry.date, [older.date, newer.date])}</span>
-            <span className="display mt-1 text-[52px]" style={{ color: scoreTone(entry.result.clarity_index) }}>
+            <span className="display mt-1 text-[52px]" style={{ color: TONE_INK[toneOfScore(entry.result.clarity_index)] }}>
               {entry.result.clarity_index}
             </span>
             <span className="mt-1 text-[13px] leading-snug">{noWidow(entry.result.headline)}</span>
@@ -1202,7 +1473,7 @@ function CompareView({
                   <th scope="row" className="py-3 text-[12px] font-medium text-[var(--taupe)]">
                     {name}
                     {comparable && (
-                      <span className={`block text-[12px] font-semibold ${change === 0 ? "" : better ? "text-[var(--sage)]" : "text-[var(--terra-ink)]"}`}>
+                      <span className={`block text-[12px] font-semibold ${change === 0 ? "" : better ? "text-[var(--emerald)]" : "text-[var(--terra-ink)]"}`}>
                         {change === 0 ? "No change" : `${signed(change)}, ${better ? "better" : "worse"}`}
                       </span>
                     )}
@@ -1302,7 +1573,7 @@ function HistoryView({
             </p>
           </section>
           {picking && (
-            <p role="status" className="enter rounded-2xl bg-[var(--sage-wash)] px-4 py-3 text-[14px] font-semibold text-[var(--sage)]">
+            <p role="status" className="enter rounded-2xl bg-[var(--emerald-wash)] px-4 py-3 text-[14px] font-semibold text-[var(--emerald)]">
               {picks.length ? "Now tap one more scan." : "Tap any two scans to compare."}
             </p>
           )}
@@ -1318,7 +1589,7 @@ function HistoryView({
                     aria-pressed={picking ? picked : undefined}
                     className="flex min-h-[76px] w-full items-center gap-3 px-4 py-3 text-left active:bg-[var(--well)]"
                   >
-                    <span className="display w-12 shrink-0 text-[32px]" style={{ color: scoreTone(entry.result.clarity_index) }}>
+                    <span className="display w-12 shrink-0 text-[32px]" style={{ color: TONE_INK[toneOfScore(entry.result.clarity_index)] }}>
                       {entry.result.clarity_index}
                     </span>
                     <span className="min-w-0 flex-1">
@@ -1334,7 +1605,7 @@ function HistoryView({
                       <span
                         aria-hidden="true"
                         className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[13px] ${
-                          picked ? "border-[var(--sage)] bg-[var(--sage)] text-[var(--surface)]" : "border-[var(--line)]"
+                          picked ? "border-[var(--emerald)] bg-[var(--emerald)] text-[var(--surface)]" : "border-[var(--line)]"
                         }`}
                       >
                         {picked ? "✓" : ""}
@@ -1384,7 +1655,7 @@ function HistoryView({
 function Hero({ entry, photo, covered }: { entry: Entry; photo: string | null; covered: boolean }) {
   const { result } = entry;
   return (
-    <section className="card-navy rise p-5">
+    <section className="card-night rise p-5">
       <div className="flex items-center gap-3">
         {photo && (
           // eslint-disable-next-line @next/next/no-img-element
@@ -1398,11 +1669,11 @@ function Hero({ entry, photo, covered }: { entry: Entry; photo: string | null; c
           />
         )}
         <div className="min-w-0">
-          <p className="text-[15px] font-semibold" style={{ color: result.clarity_index >= 80 ? "var(--sage-light)" : "var(--terra-light)" }}>
+          <p className="text-[15px] font-semibold" style={{ color: TONE_LIGHT[toneOfScore(result.clarity_index)] }}>
             {TIER_LABEL[tierOf(result)]}
           </p>
-          <p className="text-[13px] leading-snug text-[var(--on-navy-soft)]">{entry.goal}</p>
-          <p className="text-[13px] leading-snug text-[var(--on-navy-soft)]">{entry.skinFeel} skin</p>
+          <p className="text-[13px] leading-snug text-[var(--on-night-soft)]">{entry.goal}</p>
+          <p className="text-[13px] leading-snug text-[var(--on-night-soft)]">{entry.skinFeel} skin</p>
         </div>
       </div>
 
@@ -1414,72 +1685,74 @@ function Hero({ entry, photo, covered }: { entry: Entry; photo: string | null; c
       <ul className="mt-6 space-y-3.5">
         {METRICS.map(([key, name, isRisk], i) => {
           const score = result.metrics[key].score;
-          const good = onTrack(score, isRisk);
+          const tone = toneOfMetric(score, isRisk);
           return (
             <li key={key}>
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-[13px] font-semibold">
                   {name}
-                  {isRisk && <span className="font-normal text-[var(--on-navy-soft)]"> (lower is better)</span>}
+                  {isRisk && <span className="font-normal text-[var(--on-night-soft)]"> (lower is better)</span>}
                 </span>
                 <span className="display text-[20px]">
                   {score}
-                  <span className="sr-only">{good ? ", on track" : ", focus area"}</span>
+                  <span className="sr-only">, {TONE_WORD[tone]}</span>
                 </span>
               </div>
-              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--navy-track)]" aria-hidden="true">
+              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--night-track)]" aria-hidden="true">
                 <div
                   className="grow h-full rounded-full"
-                  style={vars({ width: `${score}%`, background: good ? "var(--sage-light)" : "var(--terra-light)", "--i": i })}
+                  style={vars({ width: `${score}%`, background: TONE_LIGHT[tone], "--i": i })}
                 />
               </div>
             </li>
           );
         })}
       </ul>
-      <p className="mt-4 text-[12px] text-[var(--on-navy-soft)]">Sage is on track. Terracotta is worth your attention.</p>
+      <p className="mt-4 text-[12px] text-[var(--on-night-soft)]">
+        {noWidow("Green is on track, gold is worth watching, terracotta needs work.")}
+      </p>
     </section>
   );
 }
 
 function RefineCard({
-  questions,
+  question,
   onSubmit,
 }: {
-  questions: Question[];
+  question: Question;
   onSubmit: (answers: Answer[]) => void;
 }) {
-  const [picked, setPicked] = useState<Record<number, string>>({});
-  const answers = questions.flatMap((q, i) => (picked[i] ? [{ question: q.question, answer: picked[i] }] : []));
+  const [picked, setPicked] = useState("");
   return (
-    <section className="card rise space-y-5 p-5" style={vars({ "--i": 1 })} aria-label="Refine your audit">
-      <div>
-        <h2 className={heading}>Refine Your Audit</h2>
-        <p className={`mt-1 ${soft}`}>A photo can’t tell everything. Answer what you can.</p>
-      </div>
-      {questions.map((q, i) => (
-        <fieldset key={q.question}>
-          <legend className="text-[14px] font-semibold leading-snug">{noWidow(q.question)}</legend>
-          <div className="mt-2.5 flex flex-wrap gap-2">
-            {q.options.map((option) => (
-              <button
-                key={option}
-                type="button"
-                aria-pressed={picked[i] === option}
-                onClick={() => setPicked({ ...picked, [i]: option })}
-                className={`press min-h-[44px] rounded-full border px-4 text-[13px] font-semibold ${
-                  picked[i] === option
-                    ? "border-[var(--navy)] bg-[var(--navy)] text-[var(--surface)]"
-                    : "border-[var(--line)] bg-[var(--surface)]"
-                }`}
-              >
-                {option}
-              </button>
-            ))}
-          </div>
-        </fieldset>
-      ))}
-      <button type="button" disabled={!answers.length} onClick={() => onSubmit(answers)} className="btn btn-navy w-full">
+    <section className="card rise p-5" style={vars({ "--i": 1 })} aria-label="Refine your audit">
+      <h2 className={heading}>Refine Your Audit</h2>
+      <p className={`mt-1 ${soft}`}>One answer a photo can’t give.</p>
+      <fieldset className="mt-4">
+        <legend className="text-[15px] font-semibold leading-snug">{noWidow(question.question)}</legend>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {question.options.map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-pressed={picked === option}
+              onClick={() => setPicked(option)}
+              className={`press min-h-[44px] flex-1 whitespace-nowrap rounded-full border px-4 text-[13px] font-semibold ${
+                picked === option
+                  ? "border-[var(--night)] bg-[var(--night)] text-[var(--surface)]"
+                  : "border-[var(--line)] bg-[var(--surface)]"
+              }`}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+      <button
+        type="button"
+        disabled={!picked}
+        onClick={() => onSubmit([{ question: question.question, answer: picked }])}
+        className="btn btn-ink mt-4 w-full"
+      >
         Recalculate Score & Routine
       </button>
     </section>
@@ -1496,40 +1769,54 @@ function ReadNotes({ result }: { result: StoredResult }) {
           {noWidow(result.see_professional)}
         </p>
       )}
+      {features.length > 0 && (
+        <div>
+          <h2 className="text-[14px] font-semibold text-[var(--emerald)]">Not counted against you</h2>
+          <ul className="mt-2 flex flex-wrap gap-1.5">
+            {features.map((feature) => (
+              <li key={feature} className="rounded-full bg-[var(--emerald-wash)] px-3 py-1.5 text-[12.5px] leading-snug text-[var(--emerald)]">
+                {capitalize(feature)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {result.photo_note && (
         <p className={soft}>
           <span className="font-semibold text-[var(--ink)]">About this photo. </span>
           {noWidow(result.photo_note)}
         </p>
       )}
-      {features.length > 0 && (
-        <p className={soft}>
-          <span className="font-semibold text-[var(--sage)]">Not counted against you: </span>
-          {features.join(", ")}.
-        </p>
-      )}
     </section>
   );
 }
 
+/* The four-zone diagram. `night` is the version on the dark home card. */
 function FaceMap({
-  result,
+  looks,
   selected,
   onSelect,
+  night = false,
 }: {
-  result: StoredResult;
+  looks: Record<ZoneKey, ZoneLook>;
   selected: ZoneKey;
   onSelect: (key: ZoneKey) => void;
+  night?: boolean;
 }) {
+  const outline =
+    "M100 18 C148 18 166 56 165 100 C165 128 163 147 156 167 C147 193 124 227 100 228 C76 227 53 193 44 167 C37 147 35 128 35 100 C34 56 52 18 100 18 Z";
   return (
-    <svg viewBox="0 0 200 244" className="mx-auto mt-2 block w-full max-w-[236px]" aria-hidden="true">
-      <path
-        d="M100 18 C148 18 166 56 165 100 C165 128 163 147 156 167 C147 193 124 227 100 228 C76 227 53 193 44 167 C37 147 35 128 35 100 C34 56 52 18 100 18 Z"
-        style={{ fill: "var(--surface)" }}
-      />
+    <svg
+      viewBox="20 12 160 222"
+      className={night ? "block w-[118px] shrink-0" : "mx-auto mt-2 block w-full max-w-[200px]"}
+      aria-hidden="true"
+    >
+      <path d={outline} style={{ fill: night ? "rgba(255,255,255,0.05)" : "var(--surface)" }} />
       {ZONES.map(([key]) => {
-        const status = zoneStatus(result, key);
+        const look = looks[key];
         const active = key === selected;
+        const color = night ? (active ? "var(--amber-light)" : "#ffffff") : STATUS_STYLE[look].color;
+        const opacity = night ? (active ? 0.7 : 0.1) : look === "hidden" ? (active ? 0.14 : 0.03) : active ? 0.46 : 0.14;
         return ZONE_PATHS[key].map((d, i) => (
           <path
             key={`${key}-${i}`}
@@ -1537,15 +1824,21 @@ function FaceMap({
             onClick={() => onSelect(key)}
             className="zone"
             strokeWidth="1.2"
-            strokeDasharray={status === "hidden" ? "3 3" : undefined}
-            fillOpacity={status === "hidden" ? (active ? 0.14 : 0.03) : active ? 0.42 : 0.12}
-            strokeOpacity={active ? 1 : status === "hidden" ? 0.55 : 0.3}
-            style={{ fill: STATUS_STYLE[status].color, stroke: STATUS_STYLE[status].color }}
+            strokeDasharray={look === "hidden" ? "3 3" : undefined}
+            fillOpacity={opacity}
+            strokeOpacity={active ? 1 : look === "hidden" ? 0.55 : 0.34}
+            style={{ fill: color, stroke: color }}
           />
         ));
       })}
-      <g fill="none" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.1" style={{ stroke: "var(--ink)", pointerEvents: "none" }}>
-        <path d="M100 18 C148 18 166 56 165 100 C165 128 163 147 156 167 C147 193 124 227 100 228 C76 227 53 193 44 167 C37 147 35 128 35 100 C34 56 52 18 100 18 Z" opacity="0.55" />
+      <g
+        fill="none"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="1.1"
+        style={{ stroke: night ? "#ffffff" : "var(--ink)", pointerEvents: "none" }}
+      >
+        <path d={outline} opacity="0.55" />
         <path d="M36 108 C27 104 25 122 31 134 C34 141 38 142 41 140 M164 108 C173 104 175 122 169 134 C166 141 162 142 159 140" opacity="0.4" />
         <path d="M59 97 C67 90 79 89 89 95 M111 95 C121 89 133 90 141 97" opacity="0.6" />
         <path d="M62 108 C69 101 80 101 87 108 C80 113 69 113 62 108 Z M113 108 C120 101 131 101 138 108 C131 113 120 113 113 108 Z" opacity="0.6" />
@@ -1559,17 +1852,21 @@ function FaceMap({
 }
 
 function ZoneExplorer({ result }: { result: StoredResult }) {
-  const first = ZONES.find(([key]) => zoneStatus(result, key) === "focus")?.[0] ?? "forehead_tzone";
+  const looks = Object.fromEntries(ZONES.map(([key]) => [key, zoneLook(result, key)])) as Record<ZoneKey, ZoneLook>;
+  const first =
+    ZONES.find(([key]) => looks[key] === "focus")?.[0] ??
+    ZONES.find(([key]) => looks[key] === "watch")?.[0] ??
+    "forehead_tzone";
   const [selected, setSelected] = useState<ZoneKey>(first);
   const zone = result.zone_analysis![selected];
-  const status = zoneStatus(result, selected);
+  const look = looks[selected];
   const name = ZONES.find(([key]) => key === selected)![1];
 
   return (
     <section className="card p-5" aria-label="Facial zone map">
       <h2 className={heading}>Zone by zone</h2>
       <p className={`mt-1 ${soft}`}>Tap the face or a zone name.</p>
-      <FaceMap result={result} selected={selected} onSelect={setSelected} />
+      <FaceMap looks={looks} selected={selected} onSelect={setSelected} />
       <div className="mt-3 grid grid-cols-2 gap-2">
         {ZONES.map(([key, label]) => (
           <button
@@ -1578,10 +1875,10 @@ function ZoneExplorer({ result }: { result: StoredResult }) {
             aria-pressed={key === selected}
             onClick={() => setSelected(key)}
             className={`press flex min-h-[48px] items-center gap-2 rounded-2xl border px-3 text-left text-[12.5px] font-semibold leading-tight ${
-              key === selected ? "border-[var(--navy)] bg-[var(--navy-wash)]" : "border-[var(--line)]"
+              key === selected ? "border-[var(--night)] bg-[var(--well)]" : "border-[var(--line)]"
             }`}
           >
-            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: STATUS_STYLE[zoneStatus(result, key)].color }} />
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: STATUS_STYLE[looks[key]].color }} />
             <span>{keepWords(label)}</span>
           </button>
         ))}
@@ -1589,13 +1886,13 @@ function ZoneExplorer({ result }: { result: StoredResult }) {
       <div key={selected} className="well enter mt-3 p-4" aria-live="polite">
         <div className="flex items-baseline justify-between gap-2">
           <h3 className="text-[15px] font-semibold">{name}</h3>
-          <span className="shrink-0 text-[12px] font-semibold" style={{ color: status === "focus" ? "var(--terra-ink)" : STATUS_STYLE[status].color }}>
-            {STATUS_STYLE[status].word}
+          <span className="shrink-0 text-[12px] font-semibold" style={{ color: STATUS_STYLE[look].ink }}>
+            {STATUS_STYLE[look].word}
           </span>
         </div>
         <p className={`mt-1.5 ${soft}`}>{noWidow(zone.observation)}</p>
         <p className="mt-2 text-[14px] leading-relaxed">
-          <span className="font-semibold text-[var(--sage)]">Care: </span>
+          <span className="font-semibold text-[var(--emerald)]">Care: </span>
           {noWidow(zone.care_note)}
         </p>
       </div>
@@ -1636,6 +1933,9 @@ function StepCard({
   step,
   number,
   budget,
+  cadence,
+  day,
+  isToday,
   checked,
   onToggle,
   onSwap,
@@ -1643,6 +1943,9 @@ function StepCard({
   step: AnyStep;
   number: number;
   budget?: Budget;
+  cadence?: Cadence;
+  day: number;
+  isToday: boolean;
   checked: boolean;
   onToggle: () => void;
   onSwap?: () => void;
@@ -1651,6 +1954,11 @@ function StepCard({
   const detailed = "step_title" in step ? step : null;
   const title = stepName(step);
   const usage = "step_title" in step ? step.usage || firstSentence(step.application_protocol) : step.how;
+  const scheduled = !cadence || cadence.days.includes(day);
+  const rest = !scheduled && cadence?.offDay === "rest";
+  const plain = !scheduled && cadence?.offDay === "plain";
+  const on = checked && isToday && !rest;
+  const next = rest && cadence ? DAY_LONG[[1, 2, 3, 4, 5, 6, 7].map((n) => (day + n) % 7).find((d) => cadence.days.includes(d)) ?? day] : "";
 
   return (
     <li className="card rise overflow-hidden" style={vars({ "--i": number - 1 })}>
@@ -1658,17 +1966,18 @@ function StepCard({
         <button
           type="button"
           role="checkbox"
-          aria-checked={checked}
+          aria-checked={on}
           aria-label={`Step ${number} done today: ${title}`}
+          disabled={!isToday || rest}
           onClick={onToggle}
-          className="press -m-1.5 flex h-12 w-12 shrink-0 items-center justify-center"
+          className="press -m-1.5 flex h-12 w-12 shrink-0 items-center justify-center disabled:opacity-45"
         >
           <span
             className={`relative flex h-9 w-9 items-center justify-center rounded-full border text-[13px] font-semibold tabular-nums ${
-              checked ? "border-[var(--sage)] bg-[var(--sage)]" : "border-[var(--line)] bg-[var(--surface)]"
+              on ? "border-[var(--emerald)] bg-[var(--emerald)]" : "border-[var(--line)] bg-[var(--surface)]"
             }`}
           >
-            <span className={checked ? "opacity-0" : ""}>{number}</span>
+            <span className={on ? "opacity-0" : ""}>{number}</span>
             <svg viewBox="0 0 24 24" className="absolute h-5 w-5" fill="none" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ stroke: "var(--surface)" }} aria-hidden="true">
               <path className="draw" d="M5 12.5 10 17l9-10" />
             </svg>
@@ -1676,13 +1985,33 @@ function StepCard({
         </button>
         <div className="min-w-0 flex-1">
           {detailed && <p className="text-[12px] text-[var(--taupe)]">{detailed.vehicle_type}</p>}
-          <h3 className={`text-[16px] font-semibold leading-snug ${checked ? "text-[var(--sage)]" : ""}`}>{title}</h3>
-          <p className="mt-2 inline-block rounded-full bg-[var(--olive-wash)] px-2.5 py-1 text-[12px] font-semibold leading-snug text-[var(--olive)]">
-            {stepActive(step)}
-          </p>
-          <p className="mt-2 text-[14px] leading-relaxed">{noWidow(usage)}</p>
+          <h3 className={`text-[16px] font-semibold leading-snug ${on ? "text-[var(--emerald)]" : rest ? "text-[var(--taupe)]" : ""}`}>
+            {title}
+          </h3>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <p className="rounded-full bg-[var(--olive-wash)] px-2.5 py-1 text-[12px] font-semibold leading-snug text-[var(--olive)]">
+              {stepActive(step)}
+            </p>
+            {cadence?.active && (
+              <p className="rounded-full bg-[var(--amber-wash)] px-2.5 py-1 text-[12px] font-semibold leading-snug text-[var(--amber-ink)]">
+                {cadence.label}
+              </p>
+            )}
+          </div>
+          {rest ? (
+            <p className="mt-2 text-[14px] leading-relaxed text-[var(--taupe)]">
+              Rest {isToday ? "today" : "that day"}. Next: {next}.
+            </p>
+          ) : (
+            <p className="mt-2 text-[14px] leading-relaxed">{noWidow(usage)}</p>
+          )}
+          {plain && (
+            <p className="mt-1.5 text-[12.5px] font-semibold leading-snug text-[var(--amber-ink)]">
+              {noWidow(`Use a plain version ${isToday ? "today" : "that day"}, without ${cadence!.active}.`)}
+            </p>
+          )}
           {detailed?.swapped_from && (
-            <p className="mt-1.5 text-[12px] font-semibold text-[var(--navy)]">Gentler swap for {detailed.swapped_from}</p>
+            <p className="mt-1.5 text-[12px] font-semibold text-[var(--emerald)]">Gentler swap for {detailed.swapped_from}</p>
           )}
         </div>
       </div>
@@ -1693,7 +2022,7 @@ function StepCard({
               type="button"
               onClick={() => setExpanded(!expanded)}
               aria-expanded={expanded}
-              className="flex min-h-[48px] flex-1 items-center justify-between gap-2 px-4 text-[13px] font-semibold text-[var(--taupe)] active:bg-[var(--well)]"
+              className="flex min-h-[48px] flex-1 items-center justify-between gap-2 px-4 text-[13px] font-semibold text-[var(--taupe)] active:bg-[var(--well)] max-[359px]:px-3 max-[359px]:text-[12px]"
             >
               Formula & Science
               <Icon d={ICONS.down} className={`thumb h-4 w-4 ${expanded ? "rotate-180" : ""}`} />
@@ -1703,19 +2032,19 @@ function StepCard({
                 type="button"
                 onClick={onSwap}
                 aria-label={`Too harsh, swap step ${number}: ${title}`}
-                className="min-h-[48px] shrink-0 border-l border-[var(--line)] px-4 text-[13px] font-semibold text-[var(--terra-ink)] active:bg-[var(--terra-wash)]"
+                className="min-h-[48px] shrink-0 border-l border-[var(--line)] px-4 text-[13px] font-semibold text-[var(--terra-ink)] active:bg-[var(--terra-wash)] max-[359px]:px-3 max-[359px]:text-[12px]"
               >
                 Too Harsh / Swap
               </button>
             )}
           </div>
           {expanded && (
-            <div className="enter space-y-3 px-4 pb-4">
+            <div className="enter space-y-3 px-4 pb-4 pt-1">
               <Field title="Mechanism of action">{detailed.mechanism}</Field>
               <Field title="Application rules">{detailed.application_protocol}</Field>
               {detailed.example_products.length > 0 && (
                 <div>
-                  <h4 className="text-[12px] font-semibold text-[var(--sage)]">
+                  <h4 className="text-[12px] font-semibold text-[var(--emerald)]">
                     {budget ? `${budget} examples` : "Examples"}
                   </h4>
                   <ul className="mt-0.5 space-y-0.5 text-[14px] leading-relaxed">
@@ -1737,6 +2066,61 @@ function StepCard({
   );
 }
 
+/* Seven days of the current week. A dot marks a day with a strong active. */
+function WeekStrip({ schedule, day, onDay }: { schedule: WeeklySchedule; day: number; onDay: (d: number) => void }) {
+  const now = new Date();
+  const today = weekdayIndex(now);
+  const active = (d: number, list: Cadence[]) => list.flatMap((c) => (c.active && c.days.includes(d) ? [c.active] : []));
+  const morning = [...new Set(active(day, schedule.am))];
+  const evening = [...new Set(active(day, schedule.pm))];
+  const paced = [...schedule.am, ...schedule.pm].some((c) => c.active);
+  const parts = [
+    morning.length ? `${morning.join(" and ")} in the morning` : "",
+    evening.length ? `${evening.join(" and ")} at night` : "",
+  ].filter(Boolean);
+  const when = day === today ? "Today" : DAY_LONG[day];
+  const summary = !paced
+    ? "Every step in this routine is daily."
+    : parts.length
+      ? `${when}: ${parts.join(", ")}.`
+      : `${when}: no strong actives. Cleanse, hydrate and protect.`;
+
+  return (
+    <div className="card mt-3 p-3">
+      <div className="grid grid-cols-7 gap-1" role="group" aria-label="This week’s plan">
+        {DAY_LONG.map((name, d) => {
+          const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + d - today, 12);
+          const strong = active(d, schedule.am).length + active(d, schedule.pm).length > 0;
+          const selected = d === day;
+          return (
+            <button
+              key={name}
+              type="button"
+              aria-pressed={selected}
+              aria-label={`${name}${d === today ? ", today" : ""}${strong ? ", strong active day" : ""}`}
+              onClick={() => onDay(d)}
+              className={`press flex min-h-[58px] flex-col items-center justify-center gap-0.5 rounded-full border ${
+                selected
+                  ? "border-[var(--night)] bg-[var(--night)] text-[var(--surface)]"
+                  : d === today
+                    ? "border-[var(--night)]"
+                    : "border-transparent bg-[var(--well)]"
+              }`}
+            >
+              <span className={`text-[10.5px] ${selected ? "" : "text-[var(--taupe)]"}`}>{name.slice(0, 1)}</span>
+              <span className="text-[14px] font-semibold tabular-nums">{date.getDate()}</span>
+              <span className={`h-1.5 w-1.5 rounded-full ${strong ? "bg-[var(--amber)]" : "bg-transparent"}`} />
+            </button>
+          );
+        })}
+      </div>
+      <p className="mt-2.5 px-1 text-[13px] leading-snug" aria-live="polite">
+        {noWidow(summary)}
+      </p>
+    </div>
+  );
+}
+
 function AvoidList({ result, reading }: { result: StoredResult; reading: boolean }) {
   return (
     <div className="space-y-3">
@@ -1750,7 +2134,7 @@ function AvoidList({ result, reading }: { result: StoredResult; reading: boolean
             <h4 className="text-[14px] font-semibold">{noWidow(s.habit)}</h4>
             <p className={`mt-1 ${soft}`}>{noWidow(s.why)}</p>
             <p className="mt-2 text-[14px] leading-relaxed">
-              <span className="font-semibold text-[var(--sage)]">Instead: </span>
+              <span className="font-semibold text-[var(--emerald)]">Instead: </span>
               {noWidow(s.instead)}
             </p>
           </div>
@@ -1775,7 +2159,7 @@ function AvoidList({ result, reading }: { result: StoredResult; reading: boolean
               <h4 className="text-[14px] font-semibold text-[var(--terra-ink)]">{noWidow(c.combination)}</h4>
               <p className={`mt-1 ${soft}`}>{noWidow(c.why)}</p>
               <p className="mt-1 text-[14px] leading-relaxed">
-                <span className="font-semibold text-[var(--sage)]">Instead: </span>
+                <span className="font-semibold text-[var(--emerald)]">Instead: </span>
                 {noWidow(c.instead)}
               </p>
             </div>
@@ -1799,7 +2183,9 @@ function Protocol({
   onSwap,
   swapped,
   onUndo,
+  schedule,
 }: {
+  schedule: WeeklySchedule;
   result: StoredResult;
   budget?: Budget;
   done: string[];
@@ -1814,16 +2200,27 @@ function Protocol({
   onUndo: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("am");
-  const keys = (slot: Slot) => (slot === "am" ? result.am_routine : result.pm_routine).map((_, i) => `${slot}-${i}`);
+  const todayIndex = weekdayIndex(new Date());
+  /* Null follows today, even if the app stays open past midnight. */
+  const [picked, setPicked] = useState<number | null>(null);
+  const day = picked ?? todayIndex;
+  const isToday = day === todayIndex;
+  /* Steps that rest today don't count against today's progress. */
+  const keys = (slot: Slot) =>
+    (slot === "am" ? result.am_routine : result.pm_routine).flatMap((_, i) => {
+      const c = schedule[slot][i];
+      return !c || c.days.includes(todayIndex) || c.offDay !== "rest" ? [`${slot}-${i}`] : [];
+    });
   const relevant = tab === "avoid" ? [...keys("am"), ...keys("pm")] : keys(tab);
   const completed = relevant.filter((k) => done.includes(k)).length;
   const ratio = relevant.length ? completed / relevant.length : 0;
   const scope = tab === "am" ? "Morning" : tab === "pm" ? "Evening" : "Today";
+  const scheduled = schedule.am.length + schedule.pm.length > 0;
 
   return (
     <section aria-label="Your protocol">
       <h2 className={`${heading} mb-3 px-1`}>Your protocol</h2>
-      <div className="frost sticky top-[calc(env(safe-area-inset-top)+0.5rem)] z-10 rounded-[22px] border border-[var(--line)] p-1.5 shadow-[0_12px_28px_-14px_rgba(28,25,23,0.3)]">
+      <div className="frost sticky top-[calc(env(safe-area-inset-top)+3.9rem)] z-10 rounded-[22px] border border-[var(--line)] p-1.5 shadow-[0_12px_28px_-14px_rgba(20,25,35,0.3)]">
         <Segmented<Tab>
           label="Routine"
           options={[
@@ -1843,7 +2240,7 @@ function Protocol({
             aria-valuenow={completed}
             className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--well)]"
           >
-            <div className="fill h-full w-full rounded-full bg-[var(--olive)]" style={{ transform: `scaleX(${ratio})` }} />
+            <div className="fill h-full w-full rounded-full bg-[var(--emerald)]" style={{ transform: `scaleX(${ratio})` }} />
           </div>
           <p className="shrink-0 text-[12px] font-semibold tabular-nums">
             {completed} of {relevant.length}
@@ -1851,8 +2248,12 @@ function Protocol({
         </div>
       </div>
 
+      {scheduled && tab !== "avoid" && <WeekStrip schedule={schedule} day={day} onDay={(d) => setPicked(d === todayIndex ? null : d)} />}
+
       <p role="status" className="my-3 px-1 text-[13px] text-[var(--taupe)]">
-        {relevant.length > 0 && completed === relevant.length
+        {!isToday && tab !== "avoid"
+          ? `Previewing ${DAY_LONG[day]}. Check-offs are for today.`
+          : relevant.length > 0 && completed === relevant.length
           ? `${scope} complete. ${streak}-day streak.`
           : streak
             ? `${streak}-day streak. Check off steps as you go.`
@@ -1860,9 +2261,9 @@ function Protocol({
       </p>
 
       {swapped && (
-        <div role="status" className="enter mb-3 flex items-center gap-3 rounded-2xl bg-[var(--navy)] py-2 pl-4 pr-2 text-[var(--surface)]">
+        <div role="status" className="enter mb-3 flex items-center gap-3 rounded-2xl bg-[var(--night)] py-2 pl-4 pr-2 text-[var(--surface)]">
           <p className="flex-1 py-1 text-[13px] leading-snug">{noWidow(swapped)}</p>
-          <button type="button" onClick={onUndo} className="press min-h-[44px] shrink-0 rounded-xl px-3 text-[13px] font-semibold text-[var(--olive-light)]">
+          <button type="button" onClick={onUndo} className="press min-h-[44px] shrink-0 rounded-xl px-3 text-[13px] font-semibold text-[var(--amber-light)]">
             Undo
           </button>
         </div>
@@ -1886,7 +2287,7 @@ function Protocol({
         <div className={`card p-5 text-center ${soft}`}>
           <p>The routine for this scan didn’t finish.</p>
           {onRetry && (
-            <button type="button" onClick={onRetry} className="press min-h-[44px] font-semibold text-[var(--sage)]">
+            <button type="button" onClick={onRetry} className="press min-h-[44px] font-semibold text-[var(--emerald)]">
               Try again
             </button>
           )}
@@ -1904,6 +2305,9 @@ function Protocol({
                 step={step}
                 number={i + 1}
                 budget={budget}
+                cadence={schedule[tab][i]}
+                day={day}
+                isToday={isToday}
                 checked={done.includes(`${tab}-${i}`)}
                 onToggle={() => onToggle(`${tab}-${i}`)}
                 onSwap={planning ? undefined : () => onSwap(tab, i)}
@@ -1995,7 +2399,7 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
               checked={includePhoto}
               disabled={!photo}
               onChange={() => setIncludePhoto(!includePhoto)}
-              className="h-5 w-5 shrink-0 accent-[var(--navy)]"
+              className="h-5 w-5 shrink-0 accent-[var(--night)]"
             />
             Include my selfie
           </label>
@@ -2006,7 +2410,7 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
           </p>
         </div>
       </div>
-      <button type="button" onClick={share} disabled={!ready} className="btn btn-navy mt-4 w-full">
+      <button type="button" onClick={share} disabled={!ready} className="btn btn-ink mt-4 w-full">
         <Icon d={ICONS.share} />
         Share Card
       </button>
@@ -2028,7 +2432,7 @@ function CostTable({ cost }: { cost: CostEstimate }) {
           <div
             key={tier}
             className={`flex items-baseline justify-between rounded-2xl border px-3.5 py-2.5 ${
-              tier === cost.selected ? "border-[var(--navy)] bg-[var(--navy-wash)]" : "border-[var(--line)]"
+              tier === cost.selected ? "border-[var(--night)] bg-[var(--well)]" : "border-[var(--line)]"
             }`}
           >
             <dt className="text-[13px] font-semibold">
@@ -2160,10 +2564,11 @@ function ResultView({
   onBack: () => void;
 }) {
   const { result } = entry;
+  const question = result.clarifying_questions?.[0];
 
   return (
-    <div className="space-y-4">
-      <header className="flex items-center justify-between">
+    <div className="enter space-y-4">
+      <header className="frost sticky top-0 z-20 -mx-4 -mt-[calc(1rem+env(safe-area-inset-top))] flex items-center justify-between border-b border-[var(--line)] px-4 pb-2 pt-[calc(0.5rem+env(safe-area-inset-top))]">
         <button type="button" onClick={onBack} aria-label="Back" className="press card flex h-11 w-11 items-center justify-center !rounded-full">
           <Icon d={ICONS.back} className="h-5 w-5 -translate-x-px" />
         </button>
@@ -2200,7 +2605,7 @@ function ResultView({
       {entry.answers?.length ? (
         <section className="card p-5" aria-label="Your answers">
           <h2 className="text-[15px] font-semibold">
-            Updated with your answers
+            Updated with your {entry.answers.length === 1 ? "answer" : "answers"}
             {entry.before !== undefined && `: ${entry.before} → ${result.clarity_index}`}
           </h2>
           <ul className={`mt-2 space-y-1 ${soft}`}>
@@ -2211,8 +2616,8 @@ function ResultView({
             ))}
           </ul>
         </section>
-      ) : photo && result.clarifying_questions?.length ? (
-        <RefineCard questions={result.clarifying_questions} onSubmit={onRefine} />
+      ) : photo && question ? (
+        <RefineCard key={question.question} question={question} onSubmit={onRefine} />
       ) : null}
 
       <ReadNotes result={result} />
@@ -2225,10 +2630,9 @@ function ResultView({
         </p>
       ) : null}
 
-      {result.progress_comparison && <Since data={result.progress_comparison} />}
-
       <Protocol
         result={result}
+        schedule={scheduleFor(entry)}
         budget={entry.budget}
         done={done}
         streak={streak}
@@ -2241,6 +2645,8 @@ function ResultView({
         swapped={swapped}
         onUndo={onUndo}
       />
+
+      {result.progress_comparison && <Since data={result.progress_comparison} />}
 
       <ShareSection entry={entry} photo={photo} />
 
@@ -2523,14 +2929,18 @@ export default function Page() {
   }
 
   function show(entry: Entry) {
-    setOpen({ entry, saved: true });
-    window.scrollTo(0, 0);
+    void morph(() => {
+      setOpen({ entry, saved: true });
+      window.scrollTo(0, 0);
+    });
   }
 
   function go(next: View) {
-    setOpen(null);
-    setView(next);
-    window.scrollTo(0, 0);
+    void morph(() => {
+      setOpen(null);
+      setView(next);
+      window.scrollTo(0, 0);
+    });
   }
 
   function toggle(key: string) {
@@ -2632,19 +3042,37 @@ export default function Page() {
       am: routines.am,
       pm: routines.pm,
       notes,
+      schedule: entry.result.weekly_schedule,
       done: checked,
       irritant,
       wasFlagged: known.some((f) => f.key === irritant.key),
       message,
     });
     remember((current) => flagIrritant(current, irritant));
-    amend({ ...entry, result: { ...entry.result, am_routine: am, pm_routine: pm, compatibility_notes: [message, ...notes] } });
+    const ramp = { skinFeel: entry.skinFeel, routine: entry.routine, tolerated: memory.tolerated_actives };
+    const before = { am: detailed(routines.am), pm: detailed(routines.pm), schedule: scheduleFor(entry) };
+    amend({
+      ...entry,
+      result: {
+        ...entry.result,
+        am_routine: am,
+        pm_routine: pm,
+        weekly_schedule: buildWeeklySchedule(detailed(am), detailed(pm), ramp, before),
+        compatibility_notes: [message, ...notes],
+      },
+    });
     writeChecks(entry.id, kept);
   }
 
   function undoSwap() {
     if (!open || swap?.id !== open.entry.id) return;
-    const result = { ...open.entry.result, am_routine: swap.am, pm_routine: swap.pm, compatibility_notes: swap.notes };
+    const result = {
+      ...open.entry.result,
+      am_routine: swap.am,
+      pm_routine: swap.pm,
+      compatibility_notes: swap.notes,
+      weekly_schedule: swap.schedule,
+    };
     amend({ ...open.entry, result });
     writeChecks(swap.id, swap.done);
     if (!swap.wasFlagged) remember((current) => unflagIrritant(current, swap.irritant.key));
@@ -2718,102 +3146,43 @@ export default function Page() {
             onSwap={swapStep}
             swapped={swap?.id === open.entry.id ? swap.message : ""}
             onUndo={undoSwap}
-            onBack={() => {
-              setOpen(null);
-              setSwap(null);
-            }}
+            onBack={() =>
+              void morph(() => {
+                setOpen(null);
+                setSwap(null);
+              })
+            }
           />
         ) : view === "history" ? (
-          <HistoryView history={history ?? []} log={log} onOpen={show} onClear={clear} />
+          <div className="enter">
+            <HistoryView history={history ?? []} log={log} onOpen={show} onClear={clear} />
+          </div>
         ) : (
-          <div className="space-y-4">
-            <header className="rise px-1">
+          <div className="space-y-3">
+            <header className="px-1">
               <p className="display text-[22px]">clearprotocol</p>
-              <h1 className="display mt-6 text-[42px]">Know your skin, over&nbsp;time.</h1>
-              <p className={`mt-3 max-w-[34ch] !text-[15px] ${soft}`}>
-                {noWidow("One photo gives you a Clarity Index and a routine for morning and evening.")}
-              </p>
             </header>
 
-            {!!history?.length && <StreakPill history={history} log={log} onOpen={show} />}
+            <HomeHero
+              history={history ?? []}
+              log={log}
+              onOpen={show}
+              onCamera={() => cameraRef.current?.click()}
+              onLibrary={() => libraryRef.current?.click()}
+              error={error}
+              onRetry={draft ? () => scan(draft) : undefined}
+            />
 
-            <section className="card rise space-y-5 p-4" style={vars({ "--i": 2 })} aria-label="About your skin">
-              <fieldset>
-                <legend className={`${overline} mb-2 px-1`}>Main goal</legend>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {GOALS.map((goal) => (
-                    <button
-                      key={goal}
-                      type="button"
-                      aria-pressed={context.goal === goal}
-                      onClick={() => choose({ goal })}
-                      className={`press min-h-[48px] rounded-2xl border px-3 py-1.5 text-left text-[12.5px] font-semibold leading-tight ${
-                        context.goal === goal
-                          ? "border-[var(--navy)] bg-[var(--navy)] text-[var(--surface)]"
-                          : "border-[var(--line)] bg-[var(--surface)]"
-                      }`}
-                    >
-                      <span>{keepWords(goal)}</span>
-                    </button>
-                  ))}
-                </div>
-              </fieldset>
-              <div>
-                <p className={`${overline} mb-2 px-1`}>Skin feel</p>
-                <Segmented<SkinFeel> label="Skin feel" options={same(FEELS)} value={context.skinFeel} onChange={(skinFeel) => choose({ skinFeel })} />
-              </div>
-              <div>
-                <p className={`${overline} mb-2 px-1`}>Routine level</p>
-                <Segmented<Routine>
-                  label="Routine level"
-                  options={[
-                    ["None", "No routine"],
-                    ["Basic", "Basic"],
-                    ["Heavy", "Heavy"],
-                  ]}
-                  value={context.routine}
-                  onChange={(routine) => choose({ routine })}
-                />
-              </div>
-              <div>
-                <p className={`${overline} mb-2 px-1`}>Budget</p>
-                <Segmented<Budget> label="Budget" options={same(BUDGETS)} value={context.budget} onChange={(budget) => choose({ budget })} />
-                <p className="mt-2 px-1 text-[12px] text-[var(--taupe)]">{BUDGET_HINTS[context.budget]}</p>
-              </div>
-            </section>
+            <GoalBar value={context.goal} onChange={(goal) => choose({ goal })} />
 
-            <FilterPanel
-              selected={context.filters}
+            <ProfileRow
+              context={context}
               harsh={memory.flagged_irritants}
-              onChange={(filters) => choose({ filters })}
+              onChoose={choose}
               onForget={(key) => remember((current) => unflagIrritant(current, key))}
             />
 
-            {error && (
-              <div role="alert" className="rounded-3xl bg-[var(--terra-wash)] p-4 text-[14px] text-[var(--terra-ink)]">
-                <p>{noWidow(error)}</p>
-                {draft && (
-                  <button type="button" onClick={() => scan(draft)} className="press min-h-[44px] font-semibold underline">
-                    Retry this photo
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="frost sticky bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-10 flex gap-2 rounded-full p-1.5 shadow-[0_14px_34px_-16px_rgba(28,25,23,0.35)]">
-              <button type="button" onClick={() => cameraRef.current?.click()} className="btn btn-navy flex-1 !px-3 !text-[14px]">
-                <Icon d={ICONS.camera} />
-                Take Selfie & Scan
-              </button>
-              <button type="button" onClick={() => libraryRef.current?.click()} className="btn btn-soft !px-3.5 !text-[14px]">
-                <Icon d={ICONS.upload} />
-                <span>
-                  <span className="max-[374px]:sr-only">Upload </span>Photo
-                </span>
-              </button>
-            </div>
-
-            <p className="px-3 text-center text-[12px] leading-relaxed text-[var(--taupe)]">
+            <p className="px-3 pt-1 text-center text-[12px] leading-relaxed text-[var(--taupe)]">
               {noWidow("Your photo, selections, photo-check readings, last scan’s scores and ingredient reactions are sent for analysis by Anthropic. This app doesn’t save the photo. Results, streaks and skin memory stay on this device.")}
             </p>
             <Notes items={["Face a window and turn off beauty filters for a more consistent read."]} />
@@ -2826,7 +3195,14 @@ export default function Page() {
         inert={covered}
         className="frost fixed inset-x-0 bottom-0 z-20 border-t border-[var(--line)] pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="mx-auto grid max-w-[430px] grid-cols-2">
+        <div className="relative mx-auto grid max-w-[430px] grid-cols-2">
+          <span
+            aria-hidden="true"
+            className="thumb pointer-events-none absolute left-0 top-0 flex w-1/2 justify-center"
+            style={{ transform: `translateX(${view === "history" ? 100 : 0}%)`, viewTransitionName: "tab-bar" } as CSSProperties}
+          >
+            <span className="h-[3px] w-12 rounded-b-full bg-[var(--emerald)]" />
+          </span>
           {(
             [
               ["scan", "Scan", ICONS.camera],
@@ -2839,7 +3215,7 @@ export default function Page() {
               aria-current={view === id ? "page" : undefined}
               onClick={() => go(id)}
               className={`press flex min-h-[58px] flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${
-                view === id ? "text-[var(--navy)]" : "text-[var(--taupe)]"
+                view === id ? "text-[var(--ink)]" : "text-[var(--taupe)]"
               }`}
             >
               <Icon d={icon} />
