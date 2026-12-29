@@ -2,16 +2,83 @@
 
 import { ChangeEvent, CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { Goal, Routine, ScanResult, SkinFeel, Step } from "./api/scan/route";
+import type {
+  Budget,
+  Filter,
+  Goal,
+  Phase,
+  ProgressComparison,
+  Routine,
+  ScanResult,
+  SkinFeel,
+  Step,
+  Zone,
+} from "./api/scan/route";
 
 const DISCLAIMER =
   "AI cosmetic estimate from one photo. Not medical advice or a diagnosis. Lighting and camera affect scores.";
 
-type Context = { goal: Goal; skinFeel: SkinFeel; routine: Routine };
+type Context = { goal: Goal; skinFeel: SkinFeel; routine: Routine; budget: Budget; filters: Filter[] };
 type Status = "idle" | "preparing" | "scanning";
 type View = "scan" | "history";
-type Entry = Context & { id: string; date: string; result: ScanResult };
+type LegacyStep = { product: string; active: string; how: string };
+type AnyStep = Step | LegacyStep;
+type Core = "headline" | "clarity_index" | "metrics" | "stop_doing" | "cautions" | "see_professional";
+type Dossier =
+  | "skin_profile_summary"
+  | "zone_analysis"
+  | "avoid_ingredients"
+  | "clash_rules"
+  | "lifestyle_factors"
+  | "roadmap"
+  | "progress_comparison";
+type StoredResult = Pick<ScanResult, Core> &
+  Partial<Pick<ScanResult, Dossier>> & {
+    am_routine: AnyStep[];
+    pm_routine: AnyStep[];
+    timeline?: { weeks: string; expect: string }[];
+  };
+type Entry = {
+  goal: string;
+  skinFeel: string;
+  routine: string;
+  budget?: Budget;
+  filters?: Filter[];
+  id: string;
+  date: string;
+  result: StoredResult;
+};
 type Checks = { day: string; done: Record<string, string[]> };
+
+const GOALS: readonly Goal[] = [
+  "Breakouts & Congestion",
+  "Redness & Rosacea-Prone",
+  "Dark Spots & Uneven Tone",
+  "Fine Lines & Aging",
+  "Dryness & Barrier Repair",
+  "Oil & Enlarged Pores",
+  "Dark Circles & Puffiness",
+  "Razor Bumps & Ingrowns",
+];
+const FEELS: readonly SkinFeel[] = ["Oily", "Dry", "Combo", "Sensitive"];
+const ROUTINES: readonly Routine[] = ["None", "Basic", "Heavy"];
+const BUDGETS: readonly Budget[] = ["Drugstore", "Clinical", "Luxury"];
+const FILTERS: readonly (readonly [Filter, string])[] = [
+  ["Fragrance-Free", "No added fragrance or essential oils"],
+  ["Niacinamide-Free", "No niacinamide"],
+  ["Benzoyl-Peroxide-Free", "No benzoyl peroxide"],
+  ["Acid/Retinoid-Free", "No exfoliating or azelaic acids, no retinoids"],
+  ["Fungal-Acne Safe", "Best effort: skips common oils, esters and ferments"],
+  ["Pregnancy/Nursing Safe", "Skips retinoids and other flagged actives. Still ask your provider"],
+];
+const DEFAULT_CONTEXT: Context = {
+  goal: "Breakouts & Congestion",
+  skinFeel: "Combo",
+  routine: "Basic",
+  budget: "Drugstore",
+  filters: [],
+};
+const PREFS_KEY = "clearprotocol.prefs.v1";
 
 const HISTORY_KEY = "clearprotocol.history.v1";
 const CHECKS_KEY = "clearprotocol.checks.v1";
@@ -52,7 +119,8 @@ function isEntry(value: unknown): value is Entry {
     typeof r?.clarity_index === "number" &&
     typeof r.headline === "string" &&
     METRICS.every(([key]) => typeof r.metrics?.[key]?.score === "number") &&
-    [r.stop_doing, r.am_routine, r.pm_routine, r.timeline, r.cautions].every(Array.isArray)
+    [r.stop_doing, r.am_routine, r.pm_routine, r.cautions].every(Array.isArray) &&
+    (Array.isArray(r.timeline) || typeof r.roadmap?.days_1_7?.expect === "string")
   );
 }
 
@@ -76,6 +144,26 @@ function write(key: string, value: unknown): boolean {
 function loadHistory(): Entry[] {
   const stored = read(HISTORY_KEY);
   return Array.isArray(stored) ? stored.filter(isEntry) : [];
+}
+
+function loadPrefs(): Context {
+  const stored = (read(PREFS_KEY) ?? {}) as Partial<Context>;
+  const pick = <T extends string>(list: readonly T[], value: unknown, fallback: T): T =>
+    list.includes(value as T) ? (value as T) : fallback;
+  const filters = Array.isArray(stored.filters) ? stored.filters : [];
+  return {
+    goal: pick(GOALS, stored.goal, DEFAULT_CONTEXT.goal),
+    skinFeel: pick(FEELS, stored.skinFeel, DEFAULT_CONTEXT.skinFeel),
+    routine: pick(ROUTINES, stored.routine, DEFAULT_CONTEXT.routine),
+    budget: pick(BUDGETS, stored.budget, DEFAULT_CONTEXT.budget),
+    filters: FILTERS.map(([id]) => id).filter((id) => filters.includes(id)),
+  };
+}
+
+function summarize(entry: Entry | undefined) {
+  if (!entry) return undefined;
+  const { headline, clarity_index, metrics } = entry.result;
+  return { date: entry.date, goal: entry.goal, headline, clarity_index, metrics };
 }
 
 function today(): string {
@@ -333,8 +421,8 @@ function ScanScreen({ photo, onCancel }: { photo: string | null; onCancel: () =>
     const tick = (now: number) => {
       start ||= now;
       const seconds = (now - start) / 1000;
-      setProgress(92 * (1 - Math.exp(-seconds / 12)));
-      setStep(seconds > 7 ? 1 : 0);
+      setProgress(92 * (1 - Math.exp(-seconds / 35)));
+      setStep(seconds > 20 ? 1 : 0);
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
@@ -372,7 +460,7 @@ function ScanScreen({ photo, onCancel }: { photo: string | null; onCancel: () =>
             <span key={s} className={`h-1.5 w-6 rounded-full ${i <= step ? "bg-[var(--accent)]" : "bg-[var(--line)]"}`} />
           ))}
         </div>
-        <p className="mt-4 text-[13px] text-[var(--muted)]">This can take up to a minute.</p>
+        <p className="mt-4 text-[13px] text-[var(--muted)]">A detailed report can take a few minutes. Keep this screen open.</p>
         <button type="button" onClick={onCancel} className={`${quiet} mt-6 px-6`}>
           Cancel
         </button>
@@ -386,14 +474,16 @@ function Segments<T extends string>({
   options,
   value,
   onChange,
+  columns = "grid-cols-3",
 }: {
   label: string;
   options: readonly (readonly [T, string])[];
   value: T;
   onChange: (v: T) => void;
+  columns?: "grid-cols-2" | "grid-cols-3" | "grid-cols-4";
 }) {
   return (
-    <div role="group" aria-label={label} className="grid grid-cols-3 gap-1 rounded-2xl bg-[#F1EFE9] p-1">
+    <div role="group" aria-label={label} className={`grid ${columns} gap-1 rounded-2xl bg-[#F1EFE9] p-1`}>
       {options.map(([id, text]) => (
         <button
           key={id}
@@ -547,7 +637,7 @@ function HistoryView({
           </ul>
           {confirming ? (
             <div className="card p-4">
-              <p className="text-[14px]">Delete all saved scans and checkmarks from this device? This can’t be undone.</p>
+              <p className="text-[14px]">Delete all saved scans, checkmarks and filter settings from this device? This can’t be undone.</p>
               <div className="mt-2 flex justify-end gap-4">
                 <button type="button" onClick={() => setConfirming(false)} className={`${quiet} px-3`}>
                   Keep
@@ -575,58 +665,286 @@ function HistoryView({
   );
 }
 
-function RoutineList({
-  prefix,
-  steps,
-  done,
+const label = "text-[12px] font-semibold text-[var(--accent)]";
+const body = "text-[14px] leading-relaxed text-[var(--muted)]";
+
+function Field({ title, children }: { title: string; children: string }) {
+  if (!children) return null;
+  return (
+    <div>
+      <h4 className={label}>{title}</h4>
+      <p className={`mt-0.5 ${body}`}>{noWidow(children)}</p>
+    </div>
+  );
+}
+
+function FilterPanel({ selected, onChange }: { selected: Filter[]; onChange: (f: Filter[]) => void }) {
+  const title = selected.length
+    ? `Allergens & Safety Filters (${selected.length} on)`
+    : "Allergens & Safety Filters";
+  return (
+    <Disclosure title={title}>
+      <ul className="divide-y divide-[var(--line)]">
+        {FILTERS.map(([id, hint]) => (
+          <li key={id}>
+            <label className="flex min-h-[54px] cursor-pointer items-center gap-3 py-2">
+              <input
+                type="checkbox"
+                checked={selected.includes(id)}
+                onChange={() =>
+                  onChange(selected.includes(id) ? selected.filter((f) => f !== id) : [...selected, id])
+                }
+                className="h-5 w-5 shrink-0 accent-[var(--accent)]"
+              />
+              <span>
+                <span className="block text-[14px] font-medium">{id}</span>
+                <span className="block text-[12px] leading-snug text-[var(--muted)]">{hint}</span>
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      <p className="border-t border-[var(--line)] py-3 text-[12px] text-[var(--muted)]">
+        Filters guide the AI and are not a guarantee. Check every ingredient list.
+      </p>
+    </Disclosure>
+  );
+}
+
+function StepCard({
+  step,
+  number,
+  budget,
+  checked,
   onToggle,
 }: {
-  prefix: string;
-  steps: Step[];
-  done: string[];
-  onToggle: (key: string) => void;
+  step: AnyStep;
+  number: number;
+  budget?: Budget;
+  checked: boolean;
+  onToggle: () => void;
 }) {
-  const count = steps.filter((_, i) => done.includes(`${prefix}-${i}`)).length;
+  const [expanded, setExpanded] = useState(false);
+  const detailed = "step_title" in step ? step : null;
+  const legacy = "step_title" in step ? null : step;
+  const title = detailed ? detailed.step_title : legacy!.product;
+  const active = detailed ? detailed.active_ingredient : legacy!.active;
+
   return (
-    <>
-      <p className="px-1 text-[13px] tabular-nums text-[var(--muted)]" aria-live="polite">
-        {count} of {steps.length} done today
+    <li className="card">
+      <div className="flex items-center gap-1 p-2">
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={checked}
+          aria-label={`Done today: ${title}`}
+          onClick={onToggle}
+          className="press flex h-11 w-11 shrink-0 items-center justify-center"
+        >
+          <span
+            className={`flex h-7 w-7 items-center justify-center rounded-full border text-[12px] font-semibold ${
+              checked
+                ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                : "border-[var(--line)] text-[var(--muted)]"
+            }`}
+          >
+            {checked ? "✓" : number}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setExpanded(!expanded)}
+          aria-expanded={detailed ? expanded : undefined}
+          disabled={!detailed}
+          className="flex min-h-[54px] flex-1 items-center justify-between gap-2 py-1 pr-2 text-left"
+        >
+          <span>
+            <span className="block text-[15px] font-semibold leading-snug">{title}</span>
+            <span className="block text-[13px] leading-snug text-[var(--muted)]">
+              {detailed ? `${detailed.vehicle_type} · ${active}` : active}
+            </span>
+          </span>
+          {detailed && (
+            <Icon
+              d={ICONS.down}
+              className={`h-4 w-4 shrink-0 text-[var(--muted)] ${expanded ? "rotate-180" : ""}`}
+            />
+          )}
+        </button>
+      </div>
+      {legacy && <p className={`px-4 pb-4 ${body}`}>{noWidow(legacy.how)}</p>}
+      {detailed && expanded && (
+        <div className="enter space-y-3 border-t border-[var(--line)] p-4">
+          <Field title="How it works">{detailed.mechanism}</Field>
+          <Field title="How to apply">{detailed.application_protocol}</Field>
+          {detailed.example_products.length > 0 && (
+            <div>
+              <h4 className={label}>{budget ? `${budget} examples` : "Examples"}</h4>
+              <ul className="mt-0.5 space-y-0.5 text-[14px] leading-relaxed">
+                {detailed.example_products.map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+              <p className="mt-1 text-[12px] text-[var(--muted)]">
+                AI-suggested and not verified. Formulas change, so check the label.
+              </p>
+            </div>
+          )}
+          <Field title="Irritation guardrail">{detailed.irritation_guardrail}</Field>
+        </div>
+      )}
+    </li>
+  );
+}
+
+const ZONES = [
+  ["forehead_tzone", "Forehead & T-Zone"],
+  ["cheeks_midface", "Cheeks & Mid-Face"],
+  ["jawline_chin", "Jawline & Chin"],
+  ["under_eye", "Under-Eye Area"],
+] as const;
+
+function ProfileDrawer({ result }: { result: StoredResult }) {
+  const profile = result.skin_profile_summary;
+  const zones: Record<string, Zone> | undefined = result.zone_analysis;
+  return (
+    <Disclosure title={profile ? "Full skin profile & zones" : "What we saw"}>
+      <div className="space-y-4 py-4">
+        {profile && (
+          <>
+            <Field title="Apparent skin type">{profile.apparent_skin_type}</Field>
+            <Field title="Barrier status">{profile.barrier_status}</Field>
+            <Field title="Tone considerations">{profile.tone_considerations}</Field>
+            <Field title="Likely contributors">{profile.root_causes}</Field>
+          </>
+        )}
+        {zones &&
+          ZONES.map(([key, name]) => (
+            <section key={key} className="rounded-2xl border border-[var(--line)] p-3">
+              <h3 className="text-[15px] font-semibold">{name}</h3>
+              <p className={`mt-1 ${body}`}>{noWidow(zones[key].observation)}</p>
+              <p className="mt-2 text-[14px] leading-relaxed">
+                <span className="font-semibold text-[var(--accent)]">Care: </span>
+                {noWidow(zones[key].care_note)}
+              </p>
+            </section>
+          ))}
+        {METRICS.map(([key, name]) => (
+          <Field key={key} title={name}>
+            {result.metrics[key].observation}
+          </Field>
+        ))}
+      </div>
+    </Disclosure>
+  );
+}
+
+function Comparison({ data }: { data: ProgressComparison }) {
+  const changes: [string, number][] = [
+    ["Clarity", data.clarity_delta],
+    ...METRICS.map(([key, name]) => [name, data.metric_deltas[key]] as [string, number]),
+  ];
+  return (
+    <section className="card space-y-3 p-4" aria-label="Since your last scan">
+      <h2 className={sectionTitle}>Since your scan on {shortDate(data.previous_date)}</h2>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
+        {changes.map(([name, delta]) => (
+          <div key={name} className="flex justify-between gap-2 text-[13px]">
+            <dt className="text-[var(--muted)]">{name}</dt>
+            <dd className="font-semibold tabular-nums">{signed(delta)}</dd>
+          </div>
+        ))}
+      </dl>
+      {data.summary && <p className="text-[14px] leading-relaxed">{noWidow(data.summary)}</p>}
+      {data.notes.length > 0 && (
+        <ul className={`list-disc space-y-1 pl-5 ${body}`}>
+          {data.notes.map((n, i) => (
+            <li key={i}>{n}</li>
+          ))}
+        </ul>
+      )}
+      <p className="text-[12px] text-[var(--muted)]">
+        Compares scores and notes, not the photos. Small changes can be lighting.
       </p>
-      <ol className="card mt-2 divide-y divide-[var(--line)] overflow-hidden">
-        {steps.map((s, i) => {
-          const key = `${prefix}-${i}`;
-          const checked = done.includes(key);
-          return (
-            <li key={key}>
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={checked}
-                onClick={() => onToggle(key)}
-                className={`flex w-full items-start gap-3 p-4 text-left ${checked ? "bg-[var(--accent-wash)]" : ""}`}
-              >
-                <span
-                  className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border ${
-                    checked ? "border-[var(--accent)] bg-[var(--accent)] text-white" : "border-[#B9B6AD]"
-                  }`}
-                >
-                  <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" aria-hidden="true">
-                    <path className="draw" d="m5 12.5 4.5 4.5L19 7.5" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                </span>
-                <span className="min-w-0 flex-1 break-words">
-                  <span className="block text-[12px] text-[var(--muted)]">
-                    Step {i + 1} · {s.product}
-                  </span>
-                  <span className="block text-[16px] font-semibold">{s.active}</span>
-                  <span className="mt-0.5 block text-[13px] leading-relaxed text-[#5F5D57]">{noWidow(s.how)}</span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
+    </section>
+  );
+}
+
+const PHASES = [
+  ["days_1_7", "Days 1–7", "Reset & Barrier Prep"],
+  ["weeks_2_4", "Weeks 2–4", "Active Adaptation & Purge Check"],
+  ["weeks_5_8", "Weeks 5–8", "Visible Clarity & Tone Results"],
+] as const;
+
+function Roadmap({ result }: { result: StoredResult }) {
+  const roadmap: Record<string, Phase> | undefined = result.roadmap;
+  return (
+    <Disclosure title={roadmap ? "8-Week Transformation Roadmap" : "What to expect"}>
+      <ol className="divide-y divide-[var(--line)]">
+        {roadmap
+          ? PHASES.map(([key, when, name]) => (
+              <li key={key} className="space-y-2 py-4">
+                <h3 className="text-[15px] font-semibold">
+                  {when} <span className="font-normal text-[var(--muted)]">· {name}</span>
+                </h3>
+                <Field title="Expect">{roadmap[key].expect}</Field>
+                <Field title="Do">{roadmap[key].do_this}</Field>
+                <Field title="Watch for">{roadmap[key].watch_for}</Field>
+              </li>
+            ))
+          : result.timeline?.map((t, i) => (
+              <li key={i} className="py-3">
+                <Field title={t.weeks}>{t.expect}</Field>
+              </li>
+            ))}
       </ol>
-    </>
+    </Disclosure>
+  );
+}
+
+function AvoidList({ result }: { result: StoredResult }) {
+  return (
+    <div className="space-y-3">
+      <section className="card divide-y divide-[var(--line)] px-4">
+        <h3 className={`py-3 ${sectionTitle}`}>Habits to stop</h3>
+        {result.stop_doing.map((s, i) => (
+          <div key={i} className="py-4">
+            <h4 className="text-[15px] font-semibold">{noWidow(s.habit)}</h4>
+            <p className={`mt-1 ${body}`}>{noWidow(s.why)}</p>
+            <p className="mt-2 text-[14px] leading-relaxed">
+              <span className="font-semibold text-[var(--accent)]">Instead: </span>
+              {noWidow(s.instead)}
+            </p>
+          </div>
+        ))}
+      </section>
+      {!!result.avoid_ingredients?.length && (
+        <section className="card divide-y divide-[var(--line)] px-4">
+          <h3 className={`py-3 ${sectionTitle}`}>Ingredients to avoid</h3>
+          {result.avoid_ingredients.map((a, i) => (
+            <div key={i} className="py-3">
+              <h4 className="text-[15px] font-semibold">{a.ingredient}</h4>
+              <p className={`mt-1 ${body}`}>{noWidow(a.why)}</p>
+            </div>
+          ))}
+        </section>
+      )}
+      {!!result.clash_rules?.length && (
+        <section className="card divide-y divide-[var(--line)] px-4">
+          <h3 className={`py-3 ${sectionTitle}`}>Don’t combine</h3>
+          {result.clash_rules.map((c, i) => (
+            <div key={i} className="py-3">
+              <h4 className="text-[15px] font-semibold">{noWidow(c.combination)}</h4>
+              <p className={`mt-1 ${body}`}>{noWidow(c.why)}</p>
+              <p className="mt-1 text-[14px] leading-relaxed">
+                <span className="font-semibold text-[var(--accent)]">Instead: </span>
+                {noWidow(c.instead)}
+              </p>
+            </div>
+          ))}
+        </section>
+      )}
+    </div>
   );
 }
 
@@ -680,7 +998,7 @@ function ResultView({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       <header className="flex items-center justify-between">
         <button
           type="button"
@@ -712,36 +1030,24 @@ function ResultView({
         </p>
       )}
 
-      <section className="card flex flex-col items-center p-5 text-center">
+      <section className="card flex flex-col items-center p-4 text-center">
         <CountingRing score={result.clarity_index} />
-        <h1 className="serif mt-4 text-[26px]">{noWidow(result.headline)}</h1>
+        <h1 className="serif mt-3 text-[24px]">{noWidow(result.headline)}</h1>
         <p className="mt-2 text-[12px] text-[var(--muted)]">
-          {entry.goal} · {entry.skinFeel} skin · {entry.routine} routine
+          {entry.goal} · {entry.skinFeel} skin
         </p>
+        <dl className="mt-3 grid w-full grid-cols-2 gap-2 text-left">
+          {METRICS.map(([key, name, isRisk]) => (
+            <div key={key} className="rounded-2xl border border-[var(--line)] px-3 py-2">
+              <dt className="text-[12px] text-[var(--muted)]">{name}</dt>
+              <dd className="flex items-baseline justify-between">
+                <span className="serif text-[24px] tabular-nums">{result.metrics[key].score}</span>
+                {isRisk && <span className="text-[10px] text-[var(--muted)]">lower is better</span>}
+              </dd>
+            </div>
+          ))}
+        </dl>
       </section>
-
-      <dl className="card divide-y divide-[var(--line)] px-4">
-        {METRICS.map(([key, name, isRisk]) => (
-          <div key={key} className="py-3">
-            <div className="flex items-baseline justify-between gap-3">
-              <dt className="text-[15px] font-medium">
-                {name}
-                {isRisk && <span className="ml-2 text-[11px] font-normal text-[var(--muted)]">lower is better</span>}
-              </dt>
-              <dd className="serif text-[24px] tabular-nums">{result.metrics[key].score}</dd>
-            </div>
-            <div className="mt-1 h-1 overflow-hidden rounded-full bg-[var(--line)]" aria-hidden="true">
-              <div
-                className="h-full origin-left bg-[var(--accent)]"
-                style={{ transform: `scaleX(${result.metrics[key].score / 100})` }}
-              />
-            </div>
-            <dd className="mt-2 text-[13px] leading-relaxed text-[var(--muted)]">
-              {noWidow(result.metrics[key].observation)}
-            </dd>
-          </div>
-        ))}
-      </dl>
 
       <button type="button" onClick={saveImage} disabled={!file} className={primary}>
         <Icon d={ICONS.share} />
@@ -759,6 +1065,10 @@ function ResultView({
         </p>
       )}
 
+      {result.progress_comparison && <Comparison data={result.progress_comparison} />}
+
+      <ProfileDrawer result={result} />
+
       <h2 className="serif pt-2 text-[24px]">Your routine</h2>
       <Segments<Tab>
         label="Routine"
@@ -772,49 +1082,49 @@ function ResultView({
       />
       <div key={tab} className="enter">
         {tab === "avoid" ? (
-          <ul className="card divide-y divide-[var(--line)] px-4">
-            {result.stop_doing.map((s, i) => (
-              <li key={i} className="py-4 text-[14px] leading-relaxed">
-                <h3 className="text-[16px] font-semibold">{noWidow(s.habit)}</h3>
-                <p className="mt-1 text-[var(--muted)]">{noWidow(s.why)}</p>
-                <p className="mt-2">
-                  <span className="font-semibold text-[var(--accent)]">Instead: </span>
-                  {noWidow(s.instead)}
-                </p>
-              </li>
-            ))}
-          </ul>
+          <AvoidList result={result} />
         ) : (
-          <RoutineList
-            prefix={tab}
-            steps={tab === "am" ? result.am_routine : result.pm_routine}
-            done={done}
-            onToggle={onToggle}
-          />
+          <ol className="space-y-2">
+            {(tab === "am" ? result.am_routine : result.pm_routine).map((step, i) => (
+              <StepCard
+                key={`${tab}-${i}`}
+                step={step}
+                number={i + 1}
+                budget={entry.budget}
+                checked={done.includes(`${tab}-${i}`)}
+                onToggle={() => onToggle(`${tab}-${i}`)}
+              />
+            ))}
+          </ol>
         )}
       </div>
 
-      <Disclosure title="What to expect">
-        <dl className="divide-y divide-[var(--line)]">
-          {result.timeline.map((t, i) => (
-            <div key={i} className="py-3">
-              <dt className="text-[13px] font-semibold tabular-nums">{t.weeks}</dt>
-              <dd className="mt-1 text-[14px] leading-relaxed text-[var(--muted)]">{noWidow(t.expect)}</dd>
-            </div>
-          ))}
-        </dl>
-      </Disclosure>
-      <Notes items={result.cautions} />
+      <Roadmap result={result} />
+      {!!result.lifestyle_factors?.length && (
+        <Disclosure title="Daily Lifestyle & Habit Protocol">
+          <ul className="divide-y divide-[var(--line)]">
+            {result.lifestyle_factors.map((f, i) => (
+              <li key={i} className="py-3">
+                <h3 className="text-[15px] font-semibold">{f.title}</h3>
+                <p className="mt-1 text-[14px] leading-relaxed">{noWidow(f.action)}</p>
+                <p className={`mt-1 ${body}`}>{noWidow(f.why)}</p>
+              </li>
+            ))}
+          </ul>
+        </Disclosure>
+      )}
+      <Notes
+        items={[
+          ...(entry.filters?.length ? [`Filters used: ${entry.filters.join(", ")}.`] : []),
+          ...result.cautions,
+        ]}
+      />
     </div>
   );
 }
 
 export default function Page() {
-  const [context, setContext] = useState<Context>({
-    goal: "Clear Breakouts",
-    skinFeel: "Combo",
-    routine: "Basic",
-  });
+  const [context, setContext] = useState<Context>(DEFAULT_CONTEXT);
   const [view, setView] = useState<View>("scan");
   const [status, setStatus] = useState<Status>("idle");
   const [photo, setPhoto] = useState<string | null>(null);
@@ -832,6 +1142,7 @@ export default function Page() {
     const sync = () => {
       setHistory(loadHistory());
       setChecks(loadChecks());
+      setContext(loadPrefs());
     };
     sync();
     window.addEventListener("storage", sync);
@@ -843,6 +1154,12 @@ export default function Page() {
     };
   }, []);
 
+  function choose(patch: Partial<Context>) {
+    const next = { ...context, ...patch };
+    setContext(next);
+    write(PREFS_KEY, next);
+  }
+
   async function scan(dataUrl: string) {
     const run = ++runRef.current;
     setStatus("scanning");
@@ -853,11 +1170,17 @@ export default function Page() {
       const res = await fetch("/api/scan", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ image: dataUrl.split(",")[1], ...context }),
+        body: JSON.stringify({
+          image: dataUrl.split(",")[1],
+          ...context,
+          previous: summarize(loadHistory()[0]),
+        }),
         signal: controller.signal,
       });
       const data = await res.json().catch(() => null);
-      if (!res.ok || !data) throw new Error(data?.error || "Analysis failed. Please try again.");
+      if (!res.ok || !data || data.error) {
+        throw new Error(data?.error || "Analysis failed. Please try again.");
+      }
       if (run !== runRef.current) return;
 
       const entry: Entry = {
@@ -942,9 +1265,11 @@ export default function Page() {
     try {
       window.localStorage.removeItem(HISTORY_KEY);
       window.localStorage.removeItem(CHECKS_KEY);
+      window.localStorage.removeItem(PREFS_KEY);
     } catch {}
     setHistory([]);
     setChecks({ day: today(), done: {} });
+    setContext(DEFAULT_CONTEXT);
   }
 
   return (
@@ -979,30 +1304,52 @@ export default function Page() {
 
             <ProgressCard history={history} onOpen={show} />
 
-            <section className="card space-y-2 p-3" aria-label="About your skin">
-              <Segments<Goal>
-                label="Primary goal"
-                options={same(["Clear Breakouts", "Fade Red Marks", "Texture & Tone"] as const)}
-                value={context.goal}
-                onChange={(goal) => setContext({ ...context, goal })}
-              />
-              <Segments<SkinFeel>
-                label="Skin feel"
-                options={same(["Oily", "Dry", "Combo"] as const)}
-                value={context.skinFeel}
-                onChange={(skinFeel) => setContext({ ...context, skinFeel })}
-              />
-              <Segments<Routine>
-                label="Current routine"
-                options={[
-                  ["None", "No routine"],
-                  ["Basic", "Basic"],
-                  ["Heavy", "Heavy"],
-                ]}
-                value={context.routine}
-                onChange={(routine) => setContext({ ...context, routine })}
-              />
+            <section className="card space-y-3 p-3" aria-label="About your skin">
+              <div>
+                <p className={`${sectionTitle} mb-1.5 px-1`}>Main goal</p>
+                <Segments<Goal>
+                  label="Main goal"
+                  columns="grid-cols-2"
+                  options={same(GOALS)}
+                  value={context.goal}
+                  onChange={(goal) => choose({ goal })}
+                />
+              </div>
+              <div>
+                <p className={`${sectionTitle} mb-1.5 px-1`}>Skin feel</p>
+                <Segments<SkinFeel>
+                  label="Skin feel"
+                  columns="grid-cols-4"
+                  options={same(FEELS)}
+                  value={context.skinFeel}
+                  onChange={(skinFeel) => choose({ skinFeel })}
+                />
+              </div>
+              <div>
+                <p className={`${sectionTitle} mb-1.5 px-1`}>Current routine</p>
+                <Segments<Routine>
+                  label="Current routine"
+                  options={[
+                    ["None", "No routine"],
+                    ["Basic", "Basic"],
+                    ["Heavy", "Heavy"],
+                  ]}
+                  value={context.routine}
+                  onChange={(routine) => choose({ routine })}
+                />
+              </div>
+              <div>
+                <p className={`${sectionTitle} mb-1.5 px-1`}>Product budget</p>
+                <Segments<Budget>
+                  label="Product budget"
+                  options={same(BUDGETS)}
+                  value={context.budget}
+                  onChange={(budget) => choose({ budget })}
+                />
+              </div>
             </section>
+
+            <FilterPanel selected={context.filters} onChange={(filters) => choose({ filters })} />
 
             {error && (
               <div role="alert" className="rounded-2xl border border-[#F1C9CC] bg-[#FFF5F5] p-4 text-[14px] text-[#8E1C27]">
@@ -1015,7 +1362,7 @@ export default function Page() {
               </div>
             )}
 
-            <div>
+            <div className="sticky bottom-[calc(3.5rem+1px+env(safe-area-inset-bottom))] z-10 -mx-4 bg-[var(--canvas)] px-4 pt-2">
               <button type="button" onClick={() => cameraRef.current?.click()} className={primary}>
                 <Icon d={ICONS.camera} />
                 Take a photo
@@ -1026,7 +1373,7 @@ export default function Page() {
             </div>
 
             <p className="mx-auto text-center text-[12px] leading-relaxed text-[var(--muted)]">
-              {noWidow("Your photo is sent to Anthropic for analysis and isn’t saved by this app. Results stay on this device.")}
+              {noWidow("Your photo, selections and last scan’s scores are sent to Anthropic for analysis. This app doesn’t save the photo. Results and filters are stored on this device.")}
             </p>
             <Notes items={["Face a window and skip filters for a more consistent read."]} />
           </div>
