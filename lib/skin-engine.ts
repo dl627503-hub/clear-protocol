@@ -635,17 +635,29 @@ export type Rules = {
   flagged?: readonly IrritantRef[];
   gentle?: boolean;
   tier?: Tier;
+  gentleFirst?: boolean;
 };
 
-/* Softened plans (clear skin, or a possible minor) leave strong actives out. */
+/* Softened plans leave strong actives out: clear skin needs none, a stressed barrier can't take
+   exfoliants or retinoids, and a possible minor gets no retinoid. */
 function tooStrong(ids: IngredientId[], rules: Rules): boolean {
+  if (rules.gentleFirst && has(ids, "retinoid")) return true;
   if (rules.tier === "clear") {
-    return has(ids, "retinoid") || exfoliates(ids) || has(ids, "bpo") || ids.includes("azelaic_acid");
+    return has(ids, "retinoid") || exfoliates(ids) || has(ids, "bpo") || has(ids, "sulfur") || ids.includes("azelaic_acid");
   }
+  if (rules.tier === "severe") return has(ids, "retinoid") || exfoliates(ids) || ids.includes("ascorbic_acid");
   return Boolean(rules.gentle) && has(ids, "retinoid");
 }
 
+/* Grains, brushes and abrasive tools. They are left out of every routine. */
+const SCRUB =
+  /\b(scrubs?|scrubbing|walnut|apricot (kernel|shell|seed)s?|pumice|micro-?beads?|exfoliating (beads?|brush|grains?|powder|cloth|mitt|gloves?)|cleansing brush|konjac|loofah|dermaplan\w*|microdermabrasion)\b/i;
+const NO_SCRUB = /\b(non|no|without)[- ](scrub\w*|micro-?beads?)\b|\bscrub[- ]free\b/gi;
+export const isScrub = (text: string) => SCRUB.test(text.replace(NO_SCRUB, " "));
+const scrubs = (step: Step) => isScrub(describe(step));
+
 const allowed = (step: Step, rules: Rules) =>
+  !scrubs(step) &&
   !violatedFilters(step, rules.filters).length &&
   !isFlagged(step, rules.flagged ?? []) &&
   !tooStrong(idsOf(step), rules) &&
@@ -720,7 +732,7 @@ export type Cadence = {
   offDay: "rest" | "plain" | null;
 };
 export type WeeklySchedule = { am: Cadence[]; pm: Cadence[] };
-export type Ramp = { skinFeel?: string; routine?: string; tolerated?: readonly IngredientId[] };
+export type Ramp = { skinFeel?: string; routine?: string; tolerated?: readonly IngredientId[]; tier?: Tier };
 
 const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
 const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -752,7 +764,8 @@ export function buildWeeklySchedule(
   previous?: { am: readonly Step[]; pm: readonly Step[]; schedule: WeeklySchedule },
 ): WeeklySchedule {
   const sensitive = ramp.skinFeel === "Sensitive";
-  const careful = sensitive || ramp.routine !== "Heavy";
+  /* Active or inflamed skin starts slowly, whatever the routine was before. */
+  const careful = sensitive || ramp.routine !== "Heavy" || ramp.tier === "moderate" || ramp.tier === "severe";
   const tolerated = new Set(ramp.tolerated ?? []);
   const assigned = new Map<IngredientId, number[]>();
 
@@ -810,6 +823,77 @@ export function isSchedule(value: unknown, am: number, pm: number): value is Wee
 
 const WHEN: Record<Slot, string> = { am: "morning", pm: "evening" };
 
+export const PROTOCOLS: Record<Tier, { name: string; note: string }> = {
+  clear: { name: "Maintenance & UV-Defense", note: "Light care to keep things as they are. Nothing harsh." },
+  mostly_clear: { name: "Everyday Balance", note: "Gentle upkeep, with at most one stronger step." },
+  mild: { name: "Targeted Care", note: "A few focused steps, introduced one at a time." },
+  moderate: { name: "Gradual Clear-Up", note: "Stronger steps start slowly and build up." },
+  severe: { name: "Barrier-First + Gentle Targeted Care", note: "Calm comes first. No scrubs, exfoliating acids or retinoids for now." },
+};
+
+/* Extras that are welcome on a stressed barrier. Anything else waits. */
+const CALMING: readonly IngredientId[] = [
+  "panthenol",
+  "centella",
+  "niacinamide",
+  "ceramides",
+  "hyaluronic_acid",
+  "glycerin",
+  "squalane",
+  "colloidal_oatmeal",
+  "green_tea",
+  "zinc_pca",
+  "soothing_base",
+];
+
+/* Benzoyl peroxide above 2.5% stings more, so a stressed barrier gets 2.5%. */
+const BPO_CAP = 2.5;
+const BPO_NOTE = "Set benzoyl peroxide at 2.5% to go easier on your skin.";
+const PERCENT = String.raw`(\d+(?:\.\d+)?(?:\s*(?:-|–|to)\s*\d+(?:\.\d+)?)?)\s*%`;
+const BPO_NAME = String.raw`(?:benzoyl[- ]peroxide|\bbpo\b)`;
+const BPO_THEN_PERCENT = new RegExp(`(${BPO_NAME}[^%\\d+,.]{0,14})${PERCENT}`, "gi");
+const PERCENT_THEN_BPO = new RegExp(`${PERCENT}(\\s*${BPO_NAME})`, "gi");
+const overCap = (amounts: readonly string[] | null) =>
+  Boolean(amounts?.some((a) => (a.match(/\d+(?:\.\d+)?/g) ?? []).some((n) => Number(n) > BPO_CAP)));
+const capBpo = (text: string) =>
+  text
+    .replace(BPO_THEN_PERCENT, (all, name: string, amount: string) => (overCap([amount]) ? `${name}${BPO_CAP}%` : all))
+    .replace(PERCENT_THEN_BPO, (all, amount: string, name: string) => (overCap([amount]) ? `${BPO_CAP}%${name}` : all));
+
+/* The same step held to 2.5%, or the step itself when it already says so. */
+function milderBpo(step: Step): Step {
+  if (!has(idsOf(step), "bpo")) return step;
+  const stated = new RegExp(`${BPO_THEN_PERCENT.source}|${PERCENT_THEN_BPO.source}`, "i");
+  const active = capBpo(step.active_ingredient);
+  const next = {
+    ...step,
+    step_title: capBpo(step.step_title),
+    vehicle_type: capBpo(step.vehicle_type),
+    active_ingredient: stated.test(active)
+      ? active
+      : active.replace(new RegExp(BPO_NAME, "i"), (name) => `${name} ${BPO_CAP}%`),
+    mechanism: capBpo(step.mechanism),
+    application_protocol: capBpo(step.application_protocol),
+    usage: capBpo(step.usage),
+  };
+  return (Object.keys(next) as (keyof Step)[]).some((key) => next[key] !== step[key]) ? next : step;
+}
+
+/* How many different strong actives a routine starts with. */
+const ACTIVE_LIMIT: Record<Tier, number> = { clear: 0, mostly_clear: 1, mild: 2, moderate: 2, severe: 1 };
+
+const isStrong = (id: IngredientId) =>
+  INGREDIENT_DB[id].families.some((f) => ["retinoid", "aha", "bha", "pha", "bpo"].includes(f));
+
+/* The leave-on step doing the targeted work, or undefined. Azelaic acid and sulfur count when the barrier is stressed. */
+function targetOf(step: Step, tier: Tier): IngredientId | undefined {
+  const category = categorize(step);
+  if (category === "cleanser" || category === "sunscreen") return undefined;
+  return idsOf(step).find(
+    (id) => isStrong(id) || (tier === "severe" && (id === "azelaic_acid" || id === "sulfur" || id === "hypochlorous_acid")),
+  );
+}
+
 function priority(step: Step): number {
   const ids = idsOf(step);
   if (categorize(step) === "sunscreen") return 9;
@@ -836,16 +920,26 @@ const label = (step: Step) => {
 
 export function validateAndEnrichProtocol(
   plan: { am_routine: readonly Step[]; pm_routine: readonly Step[]; cautions?: readonly string[] },
-  options: Rules & { budget: Budget; ramp?: Ramp },
+  options: Rules & { budget: Budget; ramp?: Ramp; goal?: string },
 ): EnrichedPlan {
   const { filters, budget } = options;
   const rules: Rules = { filters, flagged: options.flagged ?? [], gentle: options.gentle, tier: options.tier };
+  /* Mostly clear skin gets one stronger step. Unless lines are the goal, a gentler one than a retinoid
+     takes it when the draft offers both. */
+  rules.gentleFirst =
+    options.tier === "mostly_clear" &&
+    options.goal !== "Fine Lines & Aging" &&
+    [...plan.am_routine, ...plan.pm_routine].some(
+      (step) => !has(idsOf(step), "retinoid") && targetOf(step, "mostly_clear") !== undefined && allowed(step, rules),
+    );
   const notes: string[] = [];
   const slots: Record<Slot, Step[]> = { am: [], pm: [] };
 
   /* 1. Ingredient rules: prescription-only, filters, flagged irritants and softening. */
   for (const slot of ["am", "pm"] as const) {
-    for (const step of slot === "am" ? plan.am_routine : plan.pm_routine) {
+    for (const drafted of slot === "am" ? plan.am_routine : plan.pm_routine) {
+      const step = rules.tier === "severe" || rules.tier === "mostly_clear" ? milderBpo(drafted) : drafted;
+      if (step !== drafted && !notes.includes(BPO_NOTE)) notes.push(BPO_NOTE);
       if (allowed(step, rules)) {
         slots[slot].push({ ...step });
         continue;
@@ -853,18 +947,23 @@ export function validateAndEnrichProtocol(
       const ids = idsOf(step);
       const rx = ids.find((id) => INGREDIENT_DB[id].blocked);
       const broken = violatedFilters(step, filters);
+      const scrub = scrubs(step);
       const reason = rx
         ? `because ${INGREDIENT_DB[rx].blocked}`
-        : broken.length
+        : scrub
+          ? "because rubbing irritates skin and can inflame breakouts"
+          : broken.length
           ? `for ${broken.join(" and ")}`
           : isFlagged(step, rules.flagged ?? [])
             ? "because you marked it too harsh"
             : tooStrong(ids, rules)
-              ? "to keep this routine gentle"
+              ? rules.tier === "severe"
+                ? "to keep your skin barrier calm"
+                : "to keep this routine gentle"
               : "because its actives shouldn’t be combined";
       const category = categorize(step);
       const essential = category === "sunscreen" || category === "cleanser" || category === "moisturizer";
-      const swap = essential || !tooStrong(ids, rules) ? gentlerSubstitute(step, slots[slot], rules) : null;
+      const swap = essential || !(scrub || tooStrong(ids, rules)) ? gentlerSubstitute(step, slots[slot], rules) : null;
       if (swap) slots[slot].push(swap);
       notes.push(
         swap
@@ -925,7 +1024,48 @@ export function validateAndEnrichProtocol(
     slots[slot] = kept.sort((a, b) => a.i - b.i).map((k) => k.step);
   }
 
-  /* 4. Essentials: one of each identical step, morning sunscreen, and never an empty window. */
+  /* 4. Pace: a routine starts with few strong actives. A stressed barrier keeps the mildest one. */
+  const tier = rules.tier;
+  if (tier) {
+    const targets = (["pm", "am"] as const).flatMap((slot) =>
+      slots[slot].flatMap((step) => {
+        const id = targetOf(step, tier);
+        return id ? [{ slot, step, id }] : [];
+      }),
+    );
+    targets.sort((a, b) =>
+      tier === "severe"
+        ? INGREDIENT_DB[a.id].irritation - INGREDIENT_DB[b.id].irritation
+        : priority(b.step) - priority(a.step),
+    );
+    const chosen: IngredientId[] = [];
+    let used = 0;
+    for (const { slot, step, id } of targets) {
+      /* The same active morning and night counts once, except on a stressed barrier. */
+      if (chosen.includes(id) && tier !== "severe") continue;
+      if (used < ACTIVE_LIMIT[tier]) {
+        chosen.push(id);
+        used++;
+        continue;
+      }
+      slots[slot] = slots[slot].filter((s) => s !== step);
+      notes.push(`Left ${label(step)} out of the ${WHEN[slot]} for now, so new actives arrive one at a time.`);
+    }
+    /* Mostly clear skin keeps to one stronger step, so an acid cleanser gives way to a plain one. */
+    if (tier === "mostly_clear" && used > 0) {
+      for (const slot of ["am", "pm"] as const) {
+        slots[slot] = slots[slot].map((step) => {
+          if (categorize(step) !== "cleanser" || !idsOf(step).some(isStrong)) return step;
+          const plain = [S.gentleCleanser, S.ceramideCleanser].find((s) => allowed(s, rules));
+          if (!plain) return step;
+          notes.push(`Swapped the ${label(step)} cleanser for a gentle one in the ${WHEN[slot]}, to keep to one stronger step.`);
+          return { ...plain };
+        });
+      }
+    }
+  }
+
+  /* 5. Essentials: one of each identical step, morning sunscreen, and never an empty window. */
   for (const slot of ["am", "pm"] as const) {
     const seen = new Set<string>();
     slots[slot] = slots[slot].filter((s) => {
@@ -954,7 +1094,44 @@ export function validateAndEnrichProtocol(
     notes.push("Filled the evening with a gentle cleanse and moisturizer.");
   }
 
-  /* 5. Layer order, then keep only example products that obey the same rules. */
+  /* 6. Barrier first: a gentle cleanse and a moisturizer at both ends of the day, and one gentle
+     targeted step. */
+  if (tier === "severe") {
+    for (const slot of ["am", "pm"] as const) {
+      slots[slot] = slots[slot].filter((step) => {
+        const category = categorize(step);
+        const ids = idsOf(step);
+        const keep =
+          category === "cleanser" ||
+          category === "moisturizer" ||
+          category === "sunscreen" ||
+          targetOf(step, tier) !== undefined ||
+          (ids.length > 0 && ids.every((id) => CALMING.includes(id)));
+        if (!keep) notes.push(`Left ${label(step)} out of the ${WHEN[slot]} to keep things simple while your skin is stressed.`);
+        return keep;
+      });
+      for (const [category, group] of [
+        ["cleanser", [S.gentleCleanser, S.ceramideCleanser]],
+        ["moisturizer", [S.ceramideCream, S.squalaneMoisturizer]],
+      ] as const) {
+        if (slots[slot].some((s) => categorize(s) === category)) continue;
+        const step = group.find((s) => allowed(s, rules));
+        if (!step) continue;
+        slots[slot].push({ ...step });
+        notes.push(`Added a ${category === "cleanser" ? "gentle cleanser" : "barrier moisturizer"} to the ${WHEN[slot]}.`);
+      }
+    }
+    if (![...slots.am, ...slots.pm].some((s) => targetOf(s, tier))) {
+      const step = [S.azelaicCream, S.hypochlorousMist].find((s) => allowed(s, rules) && !blockerFor(s, slots.pm));
+      if (step) {
+        slots.pm.push({ ...step });
+        notes.push(`Added one gentle targeted step, ${step.active_ingredient}, to the evening.`);
+      }
+    }
+    notes.push("Retinoids and exfoliating acids are on hold until your skin is calmer or a dermatologist advises them.");
+  }
+
+  /* 7. Layer order, then keep only example products that obey the same rules. */
   for (const slot of ["am", "pm"] as const) {
     const ids = slots[slot].flatMap(idsOf);
     slots[slot] = slots[slot]
@@ -967,18 +1144,20 @@ export function validateAndEnrichProtocol(
             const named = identify(product);
             const probe = { ...step, step_title: product, vehicle_type: "", active_ingredient: product };
             return (
+              !isScrub(product) &&
               !filters.some((f) => breaks(f, named, product)) &&
               !named.some((id) => INGREDIENT_DB[id].blocked) &&
               !isFlagged(probe, rules.flagged ?? []) &&
               !tooStrong(named, rules) &&
-              !clashing(named, ids)
+              !clashing(named, ids) &&
+              !(rules.tier === "severe" && has(idsOf(step), "bpo") && overCap(product.match(/[\d.]+(?=\s*%)/g)))
             );
           })
           .slice(0, 3),
       }));
   }
 
-  /* 6. Verified notes about what was checked and what still needs care. */
+  /* 8. Verified notes about what was checked and what still needs care. */
   const checks = [
     "No retinoid shares a morning or evening with an exfoliating acid or benzoyl peroxide, and L-ascorbic acid never shares one with copper peptides.",
   ];
@@ -1004,6 +1183,7 @@ export function validateAndEnrichProtocol(
   }
 
   const cautions = (plan.cautions ?? []).slice(0, 3);
+  if (tier === "severe") cautions.unshift("Don’t pick, squeeze or scrub. It can leave lasting marks.");
   if (filters.includes("Pregnancy/Nursing Safe")) {
     cautions.unshift("Pregnant or nursing: confirm every product with your prenatal care provider before using it.");
   }
@@ -1014,7 +1194,7 @@ export function validateAndEnrichProtocol(
     cautions,
     compatibility_notes: [...new Set([...notes, ...checks])],
     estimated_monthly_cost: estimateMonthlyCost(slots.am, slots.pm, budget),
-    weekly_schedule: buildWeeklySchedule(slots.am, slots.pm, options.ramp),
+    weekly_schedule: buildWeeklySchedule(slots.am, slots.pm, { ...options.ramp, tier }),
   };
 }
 
@@ -1025,6 +1205,7 @@ export function findViolations(am: readonly Step[], pm: readonly Step[], rules: 
     steps.forEach((step, i) => {
       const ids = idsOf(step);
       for (const f of violatedFilters(step, rules.filters)) problems.push(`${slot} ${step.active_ingredient}: ${f}`);
+      if (scrubs(step)) problems.push(`${slot} ${step.active_ingredient}: scrub`);
       if (isFlagged(step, rules.flagged ?? []) && categorize(step) !== "sunscreen") {
         problems.push(`${slot} ${step.active_ingredient}: flagged`);
       }
@@ -1080,11 +1261,20 @@ const DIFFUSE = /\b(diffuse|flush(ing|ed)?|rosy|rosiness|warmth|background|overa
 const REDDISH = /\b(red|redness|pink|pinkness|flush(ing|ed)?|rosy|rosiness|warmth)\b/i;
 const FRECKLE = /\b(freckles?|freckling|ephelides|moles?|nevi|nevus|beauty marks?)\b/i;
 const NOT_FRECKLE = /\b(not|no|unlike|rather than|besides|beyond)\b[^,.;]{0,24}\b(freckl|moles?\b)/i;
-const NORMAL_PORES = /\b(sebaceous filaments?|filaments|(normal|visible|natural) pores|pores visible)\b/i;
+const NORMAL_PORES = /\b(sebaceous filaments?|filaments|(normal|visible|natural|fine|small|tiny) pores|pores visible)\b/i;
 const CLOGGED = /\b(clogged|blackheads?|whiteheads?|congest\w*)\b/i;
 const STUBBLE = /\b(stubble|razor shadow|beard shadow|shaving shadow|hair follicles?)\b/i;
 const SHAVING_TROUBLE = /\b(bumps?|ingrown\w*|irritat\w*|razor burn|inflam\w*)\b/i;
 const FLAKING = /\b(flak\w*|scal(y|es|ing)|peel\w*|crack\w*)\b/i;
+/* Healthy light on the skin, and lines that come from having a face. */
+const SHEEN = /\b(glass(y)? skin|dewy|luminous|(healthy|natural|even|soft|subtle|barrier) (sheen|glow|radiance))\b/i;
+const GREASY = /\b(oily|greasy|excess)\b/i;
+const EXPRESSION = /\b(expression|smile|laugh) lines?\b/i;
+const SLIGHT = /\b(mild(ly)?|slight(ly)?|light|faint|subtle|soft|minimal)\b/i;
+const NATURAL_FLUSH = /\b(natural(ly)?|rosy|rosiness|warmth|heat|exercise|flush(ed|ing)?)\b/i;
+/* Redness described as how the person simply looks. */
+const INNATE = /\b(natural(ly)?|rosy|rosiness)\b/i;
+const SOFTENABLE: readonly FindingKind[] = ["diffuse_redness", "oiliness", "dryness", "uneven_tone"];
 
 /* The kind the words actually describe, when they disagree with the kind the model picked. */
 function reclassify(f: Finding): Finding {
@@ -1092,12 +1282,27 @@ function reclassify(f: Finding): Finding {
   if (FRECKLE.test(text) && !NOT_FRECKLE.test(text)) return { ...f, kind: "freckle_or_mole" };
   if (NORMAL_PORES.test(text) && !CLOGGED.test(text)) return { ...f, kind: "normal_texture" };
   if (STUBBLE.test(text) && !SHAVING_TROUBLE.test(text)) return { ...f, kind: "normal_texture" };
+  if (SHEEN.test(text) && !GREASY.test(text) && !RAISED.test(text)) return { ...f, kind: "normal_texture" };
+  if (f.kind === "lines" && f.severity === "minor" && EXPRESSION.test(text)) return { ...f, kind: "normal_texture" };
+  return softened(redness(f), text);
+}
+
+/* A severity the words themselves play down is taken at their word. */
+function softened(f: Finding, said: string): Finding {
+  if (f.severity === "minor" || !f.kind || !SOFTENABLE.includes(f.kind) || RAISED.test(said)) return f;
+  const flush = f.kind === "diffuse_redness" && NATURAL_FLUSH.test(said);
+  return flush || (f.severity === "moderate" && SLIGHT.test(said)) ? { ...f, severity: "minor" } : f;
+}
+
+function redness(f: Finding): Finding {
+  const text = f.finding;
   const spotKind = !f.kind || f.kind === "blemish" || f.kind === "post_mark";
   const diffuse = DIFFUSE.test(text) && REDDISH.test(text) && !RAISED.test(text);
   const kind: FindingKind | undefined = spotKind && diffuse ? "diffuse_redness" : f.kind;
   if (kind !== "diffuse_redness") return f;
   const wording = SPOTTY.test(text) && !RAISED.test(text) ? "diffuse redness, not separate spots" : text;
-  return { ...f, kind, finding: wording, spot_count: 0 };
+  /* A severity given to spots that aren’t there doesn’t carry over to the flush. */
+  return { ...f, kind, finding: wording, spot_count: 0, severity: spotKind ? "minor" : f.severity };
 }
 
 function exclusion(f: Finding, conditions: Conditions | null, hidden: readonly ZoneName[]): Excluded | null {
@@ -1105,6 +1310,9 @@ function exclusion(f: Finding, conditions: Conditions | null, hidden: readonly Z
   const out = (reason: Excluded["reason"], note: string): Excluded => ({ finding: f, reason, note });
   if (f.kind === "freckle_or_mole") return out("natural", `freckles or moles on ${where}`);
   if (f.kind === "normal_texture") return out("natural", `normal texture on ${where}`);
+  if (f.kind === "diffuse_redness" && f.severity === "minor" && INNATE.test(f.finding) && !RAISED.test(f.finding)) {
+    return out("natural", `natural warmth on ${where}`);
+  }
   if (hidden.some((z) => ZONE_WORDS[z].test(f.zone))) return out("hidden", `${where}, not visible in frame`);
   if (!conditions || f.severity !== "minor") return null;
   if (conditions.glare && (f.kind === "dryness" || f.kind === "oiliness") && !FLAKING.test(f.finding)) {
@@ -1136,39 +1344,82 @@ export function differentiateFindings(
   return { counted, excluded };
 }
 
+/* Calibrated to four reference faces: clear 92–98, everyday 76–86, moderate 52–68 and
+   widespread 25–44. The bands between them are for faces that fall in between. */
 export const TIER_BANDS: Record<Tier, readonly [number, number]> = {
-  clear: [90, 98],
-  mostly_clear: [80, 89],
-  mild: [65, 79],
-  moderate: [45, 64],
-  severe: [0, 44],
+  clear: [92, 98],
+  mostly_clear: [76, 91],
+  mild: [69, 75],
+  moderate: [45, 68],
+  severe: [25, 44],
 };
 const TIER_ORDER: Tier[] = ["clear", "mostly_clear", "mild", "moderate", "severe"];
 const SEVERITY: Record<Severity, number> = { minor: 1, moderate: 2, severe: 3 };
 
+const DEEP = /\b(cyst\w*|nodul\w*)\b/i;
+const MANY = /\b(clusters?|clustered|several|multiple|numerous|many)\b/i;
+const SPREAD = /\b(widespread|extensive|all over|covering)\b/i;
+
+const spotsIn = (f: Finding) =>
+  f.kind === "blemish" || f.kind === "post_mark" ? Math.max(f.spot_count ?? 0, MANY.test(f.finding) ? 5 : 1) : 0;
+const total = (list: readonly Finding[]) => list.reduce((sum, f) => sum + spotsIn(f), 0);
+const zonesIn = (list: readonly Finding[]) =>
+  new Set(
+    list.map((f) => (Object.keys(ZONE_WORDS) as ZoneName[]).find((z) => ZONE_WORDS[z].test(f.zone)) ?? f.zone),
+  ).size;
+
+/* How much is going on: the worst severity, the spot count, and whether it clusters or spreads. */
+function loadOf(counted: readonly Finding[]) {
+  const worst = counted.reduce((max, f) => Math.max(max, SEVERITY[f.severity]), 0);
+  const spots = total(counted);
+  const inflamed = counted.filter((f) => f.kind === "blemish");
+  const inflamedSpots = total(inflamed);
+  const inflamedZones = zonesIn(inflamed);
+  const severeZones = zonesIn(
+    counted.filter(
+      (f) => f.severity === "severe" && (f.kind === "blemish" || f.kind === "dryness" || f.kind === "shaving_irritation"),
+    ),
+  );
+  const widespread =
+    severeZones >= 2 ||
+    (inflamedZones >= 3 && inflamedSpots >= 15) ||
+    (inflamedZones >= 2 && inflamedSpots >= 25) ||
+    (inflamed.some((f) => DEEP.test(f.finding)) && (inflamedZones >= 2 || inflamedSpots >= 3)) ||
+    inflamed.some((f) => f.severity !== "minor" && SPREAD.test(f.finding));
+  const active = counted.filter(
+    (f) => (f.kind === "blemish" || f.kind === "post_mark" || f.kind === "congestion") && f.severity !== "minor",
+  );
+  const clustered = (spots >= 5 && worst >= 2) || spots >= 10 || active.length >= 2;
+  return { worst, spots, widespread, clustered };
+}
+
 /* Keeps the tier and score consistent with what was actually counted, in both directions. */
 export function calibrateByFindings(tier: Tier, score: number, counted: readonly Finding[]): { tier: Tier; score: number } {
-  const worst = counted.reduce((max, f) => Math.max(max, SEVERITY[f.severity]), 0);
-  const spots = counted.reduce(
-    (sum, f) => sum + (f.kind === "blemish" || f.kind === "post_mark" ? Math.max(1, f.spot_count ?? 1) : 0),
-    0,
-  );
-  /* The harshest tier these findings can support, and the kindest. */
-  let harshest: Tier = "severe";
-  if (!counted.length) harshest = "clear";
-  else if (worst === 1 && counted.length <= 2 && spots <= 2) harshest = "mostly_clear";
-  else if (worst === 1) harshest = "mild";
-  else if (worst === 2 && counted.length < 4) harshest = "moderate";
-  let kindest: Tier = "clear";
-  if (worst === 3) kindest = "moderate";
-  else if (worst === 2) kindest = "mild";
-  else if (spots > 0) kindest = "mostly_clear";
+  const { worst, spots, widespread, clustered } = loadOf(counted);
+  /* The kindest and harshest tiers these findings can support. */
+  let range: readonly [Tier, Tier];
+  if (!counted.length) range = ["clear", "clear"];
+  else if (widespread) range = ["severe", "severe"];
+  else if (clustered) range = ["moderate", worst === 3 ? "severe" : "moderate"];
+  else if (worst === 3) range = ["moderate", "moderate"];
+  else if (worst === 2) range = ["mild", "moderate"];
+  else if (spots > 2 || counted.length > 4) range = ["mostly_clear", "mild"];
+  else if (spots > 0) range = ["mostly_clear", "mostly_clear"];
+  else range = ["clear", "mostly_clear"];
 
-  const index = Math.max(TIER_ORDER.indexOf(kindest), Math.min(TIER_ORDER.indexOf(harshest), TIER_ORDER.indexOf(tier)));
+  const index = Math.max(TIER_ORDER.indexOf(range[0]), Math.min(TIER_ORDER.indexOf(range[1]), TIER_ORDER.indexOf(tier)));
   const next = TIER_ORDER[index];
-  const [low, high] = TIER_BANDS[next];
+  let [low, high] = TIER_BANDS[next];
+  if (next === "mostly_clear") [low, high] = spots ? [76, 86] : [84, 91];
+  if (next === "moderate") [low, high] = worst === 3 ? [45, 64] : [52, 68];
   return { tier: next, score: Math.min(high, Math.max(low, Math.round(score))) };
 }
+
+export const DERM_NOTE =
+  "Please consider seeing a board-certified dermatologist. They can examine your skin in person and offer options that aren’t sold over the counter, and early care helps prevent lasting marks.";
+
+export const warrantsDermatologist = (tier: Tier | undefined, concerns: readonly Finding[] = []) =>
+  tier === "severe" || concerns.some((f) => f.kind === "blemish" && DEEP.test(f.finding));
 
 export type FollowUp = { question: string; options: string[] };
 
