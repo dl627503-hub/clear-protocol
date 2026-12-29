@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, CSSProperties, KeyboardEvent, MouseEvent, ReactNode, useEffect, useRef, useState } from "react";
+import { ChangeEvent, CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { Goal, Routine, ScanResult, SkinFeel, Step } from "./api/scan/route";
 
@@ -8,7 +8,21 @@ const DISCLAIMER =
   "AI cosmetic estimate from one photo. Not medical advice or a diagnosis. Lighting and camera affect scores.";
 
 type Context = { goal: Goal; skinFeel: SkinFeel; routine: Routine };
-type Status = "idle" | "preparing" | "scanning" | "done";
+type Status = "idle" | "preparing" | "scanning";
+type View = "scan" | "history";
+type Entry = Context & { id: string; date: string; result: ScanResult };
+type Checks = { day: string; done: Record<string, string[]> };
+
+const HISTORY_KEY = "clearprotocol.history.v1";
+const CHECKS_KEY = "clearprotocol.checks.v1";
+const HISTORY_LIMIT = 50;
+
+const METRICS = [
+  ["redness_pie", "Redness / PIE", false],
+  ["texture_pores", "Texture & Pores", false],
+  ["hydration_barrier", "Hydration Barrier", false],
+  ["congestion_risk", "Congestion Risk", true],
+] as const;
 
 async function compress(file: File): Promise<string> {
   const url = URL.createObjectURL(file);
@@ -29,42 +43,201 @@ async function compress(file: File): Promise<string> {
   }
 }
 
-function protocolText(r: ScanResult, c: Context): string {
-  const steps = (list: Step[]) =>
-    list.map((s, i) => `${i + 1}. ${s.product}: ${s.active}\n   ${s.how}`).join("\n");
-  const m = r.metrics;
-  return [
-    "CLEARPROTOCOL SKIN AUDIT",
-    new Date().toLocaleDateString(),
-    `Goal: ${c.goal} | Skin: ${c.skinFeel} | Routine: ${c.routine}`,
-    "",
-    `Skin Clarity Index: ${r.clarity_index}/100`,
-    `Redness / PIE: ${m.redness_pie.score}/100. ${m.redness_pie.observation}`,
-    `Texture & Pores: ${m.texture_pores.score}/100. ${m.texture_pores.observation}`,
-    `Hydration Barrier: ${m.hydration_barrier.score}/100. ${m.hydration_barrier.observation}`,
-    `Congestion Risk (lower is better): ${m.congestion_risk.score}/100. ${m.congestion_risk.observation}`,
-    "",
-    "STOP DOING",
-    ...r.stop_doing.map((s) => `- ${s.habit}. ${s.why} Instead: ${s.instead}`),
-    "",
-    "AM ROUTINE",
-    steps(r.am_routine),
-    "",
-    "PM ROUTINE",
-    steps(r.pm_routine),
-    "",
-    "TIMELINE",
-    ...r.timeline.map((t) => `${t.weeks}: ${t.expect}`),
-    "",
-    "CAUTIONS",
-    ...r.cautions.map((x) => `- ${x}`),
-    ...(r.see_professional ? ["", `SEE A PROFESSIONAL: ${r.see_professional}`] : []),
-    "",
-    DISCLAIMER,
-  ].join("\n");
+function isEntry(value: unknown): value is Entry {
+  const e = value as Entry;
+  const r = e?.result;
+  return (
+    typeof e?.id === "string" &&
+    typeof e.date === "string" &&
+    typeof r?.clarity_index === "number" &&
+    typeof r.headline === "string" &&
+    METRICS.every(([key]) => typeof r.metrics?.[key]?.score === "number") &&
+    [r.stop_doing, r.am_routine, r.pm_routine, r.timeline, r.cautions].every(Array.isArray)
+  );
 }
 
-function Icon({ d, className = "h-4 w-4" }: { d: string; className?: string }) {
+function read(key: string): unknown {
+  try {
+    return JSON.parse(window.localStorage.getItem(key) ?? "null");
+  } catch {
+    return null;
+  }
+}
+
+function write(key: string, value: unknown): boolean {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function loadHistory(): Entry[] {
+  const stored = read(HISTORY_KEY);
+  return Array.isArray(stored) ? stored.filter(isEntry) : [];
+}
+
+function today(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+function loadChecks(): Checks {
+  const stored = read(CHECKS_KEY) as Checks | null;
+  return stored?.day === today() && stored.done && typeof stored.done === "object"
+    ? stored
+    : { day: today(), done: {} };
+}
+
+const shortDate = (iso: string) =>
+  new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+const longDate = (iso: string) =>
+  new Date(iso).toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
+
+const signed = (n: number) => (n > 0 ? `+${n}` : String(n));
+
+const noWidow = (text: string) => text.trim().replace(/\s+(\S{1,14})$/, "\u00a0$1");
+
+async function morph(update: () => void): Promise<void> {
+  const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (still || typeof document.startViewTransition !== "function") {
+    flushSync(update);
+    return;
+  }
+  const transition = document.startViewTransition(() => flushSync(update));
+  transition.ready.catch(() => {});
+  transition.finished.catch(() => {});
+  await transition.updateCallbackDone;
+}
+
+function wrap(ctx: CanvasRenderingContext2D, text: string, width: number, maxLines: number) {
+  const lines: string[] = [];
+  let line = "";
+  for (const word of text.split(/\s+/)) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && ctx.measureText(next).width > width) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = next;
+    }
+  }
+  lines.push(line);
+  const clipped = lines.slice(0, maxLines);
+  const last = clipped.length - 1;
+  if (lines.length > maxLines) clipped[last] += "…";
+  while (ctx.measureText(clipped[last]).width > width && clipped[last].length > 1) {
+    clipped[last] = `${clipped[last].slice(0, -2)}…`;
+  }
+  return clipped;
+}
+
+function drawShareCard(entry: Entry): Promise<File> {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1080;
+  canvas.height = 1350;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return Promise.reject(new Error("Canvas is unavailable."));
+
+  const sans = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  const serif = 'ui-serif, "New York", Georgia, serif';
+  const text = (value: string, x: number, y: number, font: string, color = "#111111") => {
+    ctx.font = font;
+    ctx.fillStyle = color;
+    ctx.fillText(value, x, y);
+  };
+  const box = (x: number, y: number, w: number, h: number) => {
+    ctx.beginPath();
+    ctx.moveTo(x + 32, y);
+    ctx.arcTo(x + w, y, x + w, y + h, 32);
+    ctx.arcTo(x + w, y + h, x, y + h, 32);
+    ctx.arcTo(x, y + h, x, y, 32);
+    ctx.arcTo(x, y, x + w, y, 32);
+    ctx.closePath();
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fill();
+    ctx.strokeStyle = "#ECEAE4";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  };
+  const { result } = entry;
+
+  ctx.fillStyle = "#FAF9F6";
+  ctx.fillRect(0, 0, 1080, 1350);
+  text("clearprotocol", 80, 116, `600 40px ${sans}`);
+  ctx.textAlign = "right";
+  text(longDate(entry.date), 1000, 116, `400 30px ${sans}`, "#6B6963");
+  ctx.textAlign = "center";
+
+  ctx.lineCap = "round";
+  ctx.lineWidth = 22;
+  ctx.strokeStyle = "#ECEAE4";
+  ctx.beginPath();
+  ctx.arc(540, 390, 188, 0, Math.PI * 2);
+  ctx.stroke();
+  if (result.clarity_index > 0) {
+    ctx.strokeStyle = "#2D5A43";
+    ctx.beginPath();
+    ctx.arc(540, 390, 188, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * result.clarity_index) / 100);
+    ctx.stroke();
+  }
+  text(String(result.clarity_index), 540, 420, `400 150px ${serif}`);
+  text("Clarity Score", 540, 478, `500 28px ${sans}`, "#6B6963");
+
+  ctx.font = `400 44px ${serif}`;
+  wrap(ctx, result.headline, 880, 2).forEach((line, i) =>
+    text(line, 540, 660 + i * 56, `400 44px ${serif}`),
+  );
+
+  ctx.textAlign = "left";
+  METRICS.forEach(([key, name, isRisk], i) => {
+    const x = 80 + (i % 2) * 470;
+    const y = 760 + Math.floor(i / 2) * 170;
+    box(x, y, 450, 150);
+    text(name, x + 36, y + 52, `500 28px ${sans}`, "#6B6963");
+    text(String(result.metrics[key].score), x + 36, y + 118, `400 60px ${serif}`);
+    if (isRisk) {
+      ctx.textAlign = "right";
+      text("lower is better", x + 414, y + 116, `400 22px ${sans}`, "#6B6963");
+      ctx.textAlign = "left";
+    }
+  });
+
+  box(80, 1110, 920, 160);
+  text("One habit to stop", 116, 1158, `600 26px ${sans}`, "#2D5A43");
+  ctx.font = `400 32px ${sans}`;
+  wrap(ctx, result.stop_doing[0]?.habit ?? "", 848, 2).forEach((line, i) =>
+    text(line, 116, 1204 + i * 42, `400 32px ${sans}`),
+  );
+
+  ctx.textAlign = "center";
+  text("AI cosmetic estimate from one photo · not medical advice", 540, 1316, `400 24px ${sans}`, "#6B6963");
+
+  return new Promise((resolve, reject) =>
+    canvas.toBlob(
+      (blob) =>
+        blob
+          ? resolve(new File([blob], `clearprotocol-${new Date(entry.date).toLocaleDateString("en-CA")}.png`, { type: "image/png" }))
+          : reject(new Error("Could not create the image.")),
+      "image/png",
+    ),
+  );
+}
+
+function downloadFile(file: File) {
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+function Icon({ d, className = "h-5 w-5" }: { d: string; className?: string }) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -83,202 +256,181 @@ function Icon({ d, className = "h-4 w-4" }: { d: string; className?: string }) {
 
 const ICONS = {
   camera: "M4 8h3l2-3h6l2 3h3v11H4zM12 16.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z",
-  upload: "M12 16V4m0 0L7 9m5-5 5 5M5 20h14",
-  chevron: "m6 9 6 6 6-6",
-  copy: "M9 9h11v11H9zM5 15H4V4h11v1",
-  download: "M12 4v12m0 0-5-5m5 5 5-5M5 20h14",
+  history: "M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4M12 8v4l3 2",
+  back: "m15 5-7 7 7 7",
+  chevron: "m9 5 7 7-7 7",
+  down: "m6 9 6 6 6-6",
+  share: "M12 15V4m0 0L8 8m4-4 4 4M6 12H5v8h14v-8h-1",
 };
 
-const TABS = [
-  ["am", "AM PROTOCOL"],
-  ["pm", "PM PROTOCOL"],
-  ["avoid", "AVOID"],
-] as const;
-type Tab = (typeof TABS)[number][0];
+const primary =
+  "press flex min-h-[54px] w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] text-[16px] font-semibold text-white disabled:opacity-50";
+const quiet = "press min-h-[44px] text-[14px] font-medium text-[var(--muted)]";
+const sectionTitle = "text-[13px] font-semibold text-[var(--muted)]";
 
-const secondary =
-  "press card flex min-h-[52px] items-center justify-center gap-2 !rounded-full text-[14px] font-medium";
-
-const delay = (ms: number) => ({ "--delay": `${ms}ms` }) as CSSProperties;
-
-const noWidow = (text: string) => text.trim().replace(/\s+(\S{1,14})$/, "\u00a0$1");
-
-const two = (n: number) => String(n).padStart(2, "0");
-
-const prefersStill = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-const morphTarget = () => document.querySelector<HTMLImageElement>("[data-morph]");
-
-async function morph(update: () => void): Promise<void> {
-  if (prefersStill()) {
-    flushSync(update);
-    return;
-  }
-
-  if (typeof document.startViewTransition === "function") {
-    const transition = document.startViewTransition(async () => {
-      flushSync(update);
-      await morphTarget()?.decode().catch(() => {});
-    });
-    transition.ready.catch(() => {});
-    transition.finished.catch(() => {});
-    await transition.updateCallbackDone;
-    return;
-  }
-
-  const first = morphTarget()?.getBoundingClientRect();
-  flushSync(update);
-  const element = morphTarget();
-  if (!first || !element) return;
-  const last = element.getBoundingClientRect();
-  if (!last.width || !last.height) return;
-  element.style.transition = "none";
-  element.style.transformOrigin = "0 0";
-  element.style.transform = `translate(${first.left - last.left}px, ${first.top - last.top}px) scale(${
-    first.width / last.width
-  }, ${first.height / last.height})`;
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      element.style.transition = "transform 0.6s var(--ease-out)";
-      element.style.transform = "";
-    });
-  });
-}
-
-function Selfie({ src, alt, className }: { src: string; alt: string; className: string }) {
+function Ring({ value, size, children }: { value: number; size: number; children?: ReactNode }) {
+  const length = 2 * Math.PI * 54;
   return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      data-morph
-      src={src}
-      alt={alt}
-      width={3}
-      height={4}
-      className={`aspect-[3/4] object-cover ${className}`}
-      style={{ viewTransitionName: "selfie" } as CSSProperties}
-    />
+    <div className="relative shrink-0" style={{ width: size, height: size }}>
+      <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90" aria-hidden="true">
+        <circle cx="60" cy="60" r="54" fill="none" stroke="#ECEAE4" strokeWidth="6" />
+        <circle
+          cx="60"
+          cy="60"
+          r="54"
+          fill="none"
+          stroke="#2D5A43"
+          strokeWidth="6"
+          strokeLinecap="round"
+          strokeDasharray={length}
+          strokeDashoffset={length * (1 - value / 100)}
+          opacity={value > 0 ? 1 : 0}
+        />
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center">{children}</div>
+    </div>
   );
 }
 
-function ChipRow<T extends string>({
-  title,
-  options,
-  value,
-  onChange,
-}: {
-  title: string;
-  options: readonly T[];
-  value: T;
-  onChange: (v: T) => void;
-}) {
+function CountingRing({ score }: { score: number }) {
+  const [value, setValue] = useState(0);
+
+  useEffect(() => {
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let frame = 0;
+    let start = 0;
+    const tick = (now: number) => {
+      start ||= now;
+      const t = still ? 1 : Math.min(1, (now - start) / 900);
+      setValue(score * (1 - Math.pow(1 - t, 3)));
+      if (t < 1) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [score]);
+
   return (
-    <div role="group" aria-label={title} className="flex items-center gap-2">
-      <span className="eyebrow w-[52px] shrink-0 !tracking-[0.08em]" aria-hidden="true">
-        {title.split(" ").pop()}
-      </span>
-      <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 rounded-[1.125rem] bg-[var(--sunken)] p-0.5">
-        {options.map((o) => (
-          <button
-            key={o}
-            type="button"
-            aria-pressed={o === value}
-            onClick={() => onChange(o)}
-            className={`press balance min-h-[44px] rounded-2xl px-1 text-[11.5px] font-medium leading-[1.15] tracking-[-0.01em] ${
-              o === value ? "bg-[var(--ink)] text-[var(--card)]" : "text-[var(--muted)]"
-            }`}
-          >
-            {o}
-          </button>
-        ))}
+    <div role="img" aria-label={`Clarity Score ${score} out of 100`}>
+      <Ring value={value} size={152}>
+        <span className="serif text-[52px] tabular-nums" aria-hidden="true">
+          {Math.round(value)}
+        </span>
+        <span className="text-[12px] text-[var(--muted)]" aria-hidden="true">
+          Clarity Score
+        </span>
+      </Ring>
+    </div>
+  );
+}
+
+function ScanScreen({ photo, onCancel }: { photo: string | null; onCancel: () => void }) {
+  const [progress, setProgress] = useState(0);
+  const [step, setStep] = useState(0);
+
+  useEffect(() => {
+    let frame = 0;
+    let start = 0;
+    const tick = (now: number) => {
+      start ||= now;
+      const seconds = (now - start) / 1000;
+      setProgress(92 * (1 - Math.exp(-seconds / 12)));
+      setStep(seconds > 7 ? 1 : 0);
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const steps = ["Reviewing skin clarity", "Personalizing your routine"];
+
+  return (
+    <div className="fixed inset-0 z-30 overflow-hidden bg-[var(--canvas)]">
+      {photo && (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={photo} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover" />
+      )}
+      <div className="absolute inset-0 bg-[#FAF9F6]/80 backdrop-blur-2xl" />
+      <div className="relative flex h-full flex-col items-center justify-center px-6 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]">
+        <Ring value={progress} size={232}>
+          {photo && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={photo}
+              alt="Your selfie"
+              width={200}
+              height={200}
+              className="h-[196px] w-[196px] rounded-full object-cover"
+              style={{ viewTransitionName: "selfie" } as CSSProperties}
+            />
+          )}
+        </Ring>
+        <p role="status" className="serif mt-10 text-center text-[24px]">
+          {steps[step]}
+        </p>
+        <div className="mt-4 flex gap-1.5" aria-hidden="true">
+          {steps.map((s, i) => (
+            <span key={s} className={`h-1.5 w-6 rounded-full ${i <= step ? "bg-[var(--accent)]" : "bg-[var(--line)]"}`} />
+          ))}
+        </div>
+        <p className="mt-4 text-[13px] text-[var(--muted)]">This can take up to a minute.</p>
+        <button type="button" onClick={onCancel} className={`${quiet} mt-6 px-6`}>
+          Cancel
+        </button>
       </div>
     </div>
   );
 }
 
-function Viewfinder({ children }: { children: ReactNode }) {
-  const pill = "frost eyebrow absolute rounded-full px-2.5 py-1 !tracking-[0.1em]";
+function Segments<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: readonly (readonly [T, string])[];
+  value: T;
+  onChange: (v: T) => void;
+}) {
   return (
-    <section className="obsidian on-dark aspect-[4/3] w-full">
-      <svg
-        viewBox="0 0 400 300"
-        className="mesh absolute inset-0 h-full w-full text-[var(--mint)]"
-        fill="none"
-        stroke="currentColor"
-        aria-hidden="true"
-      >
-        <g strokeWidth="0.6" opacity="0.28">
-          <path d="M0 75h400M0 150h400M0 225h400M80 0v300M160 0v300M240 0v300M320 0v300" />
-        </g>
-        <g strokeWidth="1" opacity="0.75">
-          <path d="M200 38c-44 0-70 32-70 80 0 52 36 100 70 100s70-48 70-100c0-48-26-80-70-80z" />
-          <path d="M134 98q66-20 132 0M130 130q70 22 140 0M142 172q58 24 116 0M200 38v180" />
-          <path d="M168 40q-24 78 6 172M232 40q24 78-6 172" />
-          <path d="M152 116q16-10 32 0q-16 9-32 0zM216 116q16-10 32 0q-16 9-32 0zM180 176q20-9 40 0q-20 14-40 0z" />
-        </g>
-        <g fill="currentColor" stroke="none">
-          {[
-            [200, 38], [134, 98], [266, 98], [130, 130], [270, 130], [200, 140],
-            [142, 172], [258, 172], [200, 184], [200, 218], [168, 116], [232, 116],
-          ].map(([x, y]) => (
-            <circle key={`${x}-${y}`} cx={x} cy={y} r="2.2" />
-          ))}
-        </g>
-        <path strokeWidth="1.5" d="M104 70V50h20M296 70V50h-20M104 208v20h20M296 208v20h-20" />
-      </svg>
-      <div className="glide pointer-events-none absolute inset-0" aria-hidden="true">
-        <div className="h-px w-full bg-[var(--mint)] opacity-60" />
-      </div>
-      <span className={`${pill} left-3 top-3 flex items-center gap-1.5`}>
-        <span className="pulse h-1.5 w-1.5 rounded-full bg-[var(--mint)]" />
-        Optical Scan · Ready
-      </span>
-      <span className={`${pill} right-3 top-[34%]`} aria-hidden="true">
-        Surface Mapping
-      </span>
-      <span className={`${pill} left-3 top-[52%]`} aria-hidden="true">
-        Barrier Index
-      </span>
-      <h1 className="display absolute inset-x-0 bottom-0 bg-gradient-to-t from-[var(--obsidian)] to-transparent px-4 pb-3.5 pt-8 text-center text-[25px] font-semibold">
-        One photo. Your&nbsp;skin&nbsp;protocol.
-      </h1>
-      {children}
-    </section>
+    <div role="group" aria-label={label} className="grid grid-cols-3 gap-1 rounded-2xl bg-[#F1EFE9] p-1">
+      {options.map(([id, text]) => (
+        <button
+          key={id}
+          type="button"
+          aria-pressed={id === value}
+          onClick={() => onChange(id)}
+          className={`press min-h-[44px] rounded-xl px-1 text-[13px] font-medium leading-tight ${
+            id === value ? "bg-white text-[var(--ink)] shadow-[0_1px_3px_rgba(17,17,17,0.1)]" : "text-[#5F5D57]"
+          }`}
+        >
+          {text}
+        </button>
+      ))}
+    </div>
   );
 }
 
-function Disclosure({ title, meta, children }: { title: string; meta?: string; children: ReactNode }) {
+const same = <T extends string>(list: readonly T[]) => list.map((v) => [v, v] as const);
+
+function Disclosure({ title, children }: { title: string; children: ReactNode }) {
   return (
     <details className="card group">
-      <summary
-        className={`press flex min-h-[44px] cursor-pointer list-none items-center gap-3 px-4 [&::-webkit-details-marker]:hidden ${
-          meta ? "py-3" : "py-1.5"
-        }`}>
-        <span className="min-w-0 flex-1">
-          <span className="block text-[14px] font-medium">{title}</span>
-          {meta && <span className="eyebrow block">{meta}</span>}
-        </span>
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--sunken)]">
-          <Icon
-            d={ICONS.chevron}
-            className="h-4 w-4 translate-y-[0.5px] transition-transform duration-300 group-open:rotate-180"
-          />
-        </span>
+      <summary className="flex min-h-[54px] cursor-pointer list-none items-center justify-between gap-3 px-4 text-[15px] font-medium [&::-webkit-details-marker]:hidden">
+        {title}
+        <Icon d={ICONS.down} className="h-4 w-4 shrink-0 text-[var(--muted)] group-open:rotate-180" />
       </summary>
-      <div className="enter border-t border-[var(--hairline)] px-4">{children}</div>
+      <div className="border-t border-[var(--line)] px-4">{children}</div>
     </details>
   );
 }
 
-function SafetyNotes({ cautions, compact }: { cautions: string[]; compact?: boolean }) {
-  const notes = [...cautions, DISCLAIMER];
+function Notes({ items }: { items: string[] }) {
   return (
-    <Disclosure
-      title="Safety & Clinical Notes"
-      meta={compact ? undefined : notes.length === 1 ? "1 note" : `${notes.length} notes · read before starting`}
-    >
-      <ul className="divide-y divide-[var(--hairline)]">
-        {notes.map((note, i) => (
-          <li key={i} className="py-3 text-[13px] leading-relaxed text-[var(--muted)]">
+    <Disclosure title="Safety & clinical notes">
+      <ul className="divide-y divide-[var(--line)]">
+        {[...items, DISCLAIMER].map((note, i) => (
+          <li key={i} className="py-3 text-[14px] leading-relaxed text-[var(--muted)]">
             {noWidow(note)}
           </li>
         ))}
@@ -287,234 +439,143 @@ function SafetyNotes({ cautions, compact }: { cautions: string[]; compact?: bool
   );
 }
 
-function ScanOverlay({ photo }: { photo: string | null }) {
-  const elapsed = useRef<HTMLSpanElement>(null);
-
-  useEffect(() => {
-    let frame = 0;
-    let start = 0;
-    const tick = (now: number) => {
-      start ||= now;
-      const seconds = Math.floor((now - start) / 1000);
-      const text = `00:${two(Math.min(seconds, 59))}`;
-      if (elapsed.current && elapsed.current.textContent !== text) elapsed.current.textContent = text;
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, []);
-
-  const corners = [
-    "left-0 top-0 border-l-2 border-t-2 rounded-tl-2xl",
-    "right-0 top-0 border-r-2 border-t-2 rounded-tr-2xl",
-    "bottom-0 left-0 border-b-2 border-l-2 rounded-bl-2xl",
-    "bottom-0 right-0 border-b-2 border-r-2 rounded-br-2xl",
-  ];
-  const phases = [
-    ["Analyzing surface clarity...", 0],
-    ["Checking pore & redness profile...", 5000],
-    ["Building AM/PM protocol...", 12000],
-  ] as const;
+function ProgressCard({ history, onOpen }: { history: Entry[] | null; onOpen: (e: Entry) => void }) {
+  const latest = history?.[0];
+  const delta = history && history.length > 1 ? history[0].result.clarity_index - history[1].result.clarity_index : null;
 
   return (
-    <section className="reveal obsidian on-dark px-4 pb-5 pt-4">
-      <div className="flex items-center justify-between">
-        <span className="eyebrow flex items-center gap-2">
-          <span className="pulse h-1.5 w-1.5 rounded-full bg-[var(--mint)]" />
-          Analysis in progress
-        </span>
-        <span ref={elapsed} className="eyebrow tnum" aria-hidden="true">
-          00:00
-        </span>
-      </div>
-      <div className="relative mx-auto mt-4 w-full max-w-[264px] p-2.5">
-        <div className="relative aspect-[3/4] overflow-hidden rounded-3xl bg-[var(--obsidian-raised)]">
-          {photo && <Selfie src={photo} alt="Your selfie being analyzed" className="h-full w-full rounded-3xl" />}
-          <div className="sweep pointer-events-none absolute inset-0" aria-hidden="true" style={delay(160)}>
-            <div className="trail absolute inset-x-0 -top-12 h-24" />
+    <section className="card flex h-[176px] flex-col p-4" aria-label="Your progress">
+      <h2 className={sectionTitle}>Your progress</h2>
+      {latest ? (
+        <>
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="serif text-[40px] tabular-nums">{latest.result.clarity_index}</span>
+            {delta === null ? (
+              <span className="text-[13px] text-[var(--muted)]">First scan saved</span>
+            ) : (
+              <span className={`text-[14px] font-semibold tabular-nums ${delta > 0 ? "text-[var(--accent)]" : "text-[var(--muted)]"}`}>
+                {signed(delta)} pts <span className="font-normal text-[var(--muted)]">vs. previous</span>
+              </span>
+            )}
           </div>
-          <div className="sweep pointer-events-none absolute inset-0" aria-hidden="true">
-            <div className="laser absolute inset-x-0 top-0 h-0.5" />
-          </div>
-        </div>
-        <div className="bracket pointer-events-none absolute inset-0" aria-hidden="true">
-          {corners.map((c) => (
-            <span key={c} className={`absolute h-9 w-9 border-[var(--mint)] ${c}`} />
-          ))}
-        </div>
-      </div>
-      <p role="status" className="sr-only">
-        Analyzing your photo
-      </p>
-      <ol className="mt-4 space-y-1.5" aria-hidden="true">
-        {phases.map(([text, ms], i) => (
-          <li key={text} className="phase frost flex items-center gap-3 rounded-2xl px-3 py-2.5" style={delay(ms)}>
-            <span className="eyebrow tnum">{two(i + 1)}</span>
-            <span className="font-mono text-[11.5px]">{text}</span>
-          </li>
-        ))}
-      </ol>
-    </section>
-  );
-}
-
-const RADIUS = 54;
-const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
-
-function ClarityRing({ score }: { score: number }) {
-  const arc = useRef<SVGCircleElement>(null);
-  const value = useRef<HTMLSpanElement>(null);
-
-  useEffect(() => {
-    const still = prefersStill();
-    let frame = 0;
-    let start = 0;
-    const tick = (now: number) => {
-      start ||= now;
-      const t = still ? 1 : Math.min(1, (now - start) / 1400);
-      const current = score * (1 - Math.pow(1 - t, 3));
-      if (arc.current) {
-        arc.current.style.strokeDashoffset = String(CIRCUMFERENCE * (1 - current / 100));
-      }
-      if (value.current) value.current.textContent = String(Math.round(current));
-      if (t < 1) frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [score]);
-
-  return (
-    <div className="relative h-40 w-40 shrink-0" role="img" aria-label={`Clarity Index ${score} out of 100`}>
-      <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90 overflow-visible" aria-hidden="true">
-        <circle cx="60" cy="60" r={RADIUS} fill="none" strokeWidth="7" className="stroke-[oklch(1_0_0/0.1)]" />
-        <circle
-          ref={arc}
-          cx="60"
-          cy="60"
-          r={RADIUS}
-          fill="none"
-          className="stroke-[var(--mint)] drop-shadow-[0_0_5px_oklch(0.8_0.14_165/0.65)]"
-          strokeWidth="7"
-          strokeLinecap="round"
-          strokeDasharray={CIRCUMFERENCE}
-          style={{ strokeDashoffset: CIRCUMFERENCE }}
-        />
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center" aria-hidden="true">
-        <span ref={value} className="display tnum text-[54px] font-light">
-          0
-        </span>
-        <span className="eyebrow">Clarity</span>
-      </div>
-    </div>
-  );
-}
-
-const ARC_LENGTH = 2 * Math.PI * 20;
-
-function MicroArc({ score, ms }: { score: number; ms: number }) {
-  return (
-    <div className="relative h-[52px] w-[52px] shrink-0">
-      <svg viewBox="0 0 48 48" className="h-full w-full -rotate-90" aria-hidden="true">
-        <circle cx="24" cy="24" r="20" fill="none" strokeWidth="3.5" className="stroke-[oklch(1_0_0/0.11)]" />
-        <circle
-          cx="24"
-          cy="24"
-          r="20"
-          fill="none"
-          strokeWidth="3.5"
-          strokeLinecap="round"
-          className="arc stroke-[var(--mint)]"
-          strokeDasharray={ARC_LENGTH}
-          style={
-            {
-              "--length": ARC_LENGTH,
-              "--offset": ARC_LENGTH * (1 - score / 100),
-              "--delay": `${ms}ms`,
-              opacity: score === 0 ? 0 : 1,
-            } as CSSProperties
-          }
-        />
-      </svg>
-      <span className="display tnum absolute inset-0 flex items-center justify-center text-[17px] font-medium">
-        {score}
-      </span>
-    </div>
-  );
-}
-
-function badge(score: number, isRisk: boolean) {
-  const quality = isRisk ? 100 - score : score;
-  if (quality >= 75) return { text: isRisk ? "Low" : "Strong", tone: "bg-[oklch(0.86_0.12_165/0.16)] text-[var(--mint)]" };
-  if (quality >= 50) return { text: isRisk ? "Moderate" : "Fair", tone: "bg-[oklch(1_0_0/0.1)] text-[var(--on-dark)]" };
-  return { text: isRisk ? "Elevated" : "Focus", tone: "bg-[oklch(0.82_0.12_80/0.16)] text-[oklch(0.86_0.12_85)]" };
-}
-
-function ShareCard({ result, photo }: { result: ScanResult; photo: string | null }) {
-  const m = result.metrics;
-  const rows = [
-    ["Redness / PIE", m.redness_pie.score, false, "col-span-7"],
-    ["Texture & Pores", m.texture_pores.score, false, "col-span-5"],
-    ["Hydration Barrier", m.hydration_barrier.score, false, "col-span-5"],
-    ["Congestion Risk", m.congestion_risk.score, true, "col-span-7"],
-  ] as const;
-  return (
-    <section className="obsidian on-dark">
-      <header className="flex items-center justify-between px-5 pt-4">
-        <span className="text-[11px] font-semibold uppercase tracking-[0.28em]">ClearProtocol</span>
-        <span className="eyebrow">Skin Audit</span>
-      </header>
-      <div className="flex items-center justify-center gap-5 px-4 pt-4">
-        <ClarityRing score={result.clarity_index} />
-        {photo && (
-          <Selfie
-            src={photo}
-            alt="Your scanned selfie"
-            className="h-40 w-[120px] shrink-0 rounded-3xl ring-1 ring-[oklch(1_0_0/0.18)]"
-          />
-        )}
-      </div>
-      <h2 className="display mx-auto mt-3 max-w-[24ch] break-words px-5 text-center text-[21px] font-medium !leading-tight">
-        {noWidow(result.headline)}
-      </h2>
-      <dl className="mt-4 grid grid-cols-12 gap-2 px-3">
-        {rows.map(([name, score, isRisk, span], i) => {
-          const status = badge(score, isRisk);
-          const wide = span === "col-span-7";
-          return (
-            <div
-              key={name}
-              className={`enter frost flex rounded-[1.25rem] p-3 ${span} ${
-                wide ? "items-center gap-2.5" : "flex-col items-center justify-center gap-1.5 text-center"
-              }`}
-              style={delay(150 + i * 80)}
-            >
-              <dd>
-                <MicroArc score={score} ms={300 + i * 80} />
-              </dd>
-              <dt className="min-w-0">
-                <span className="block text-[11.5px] font-medium leading-tight">{noWidow(name)}</span>
-                <span className={`mt-1 inline-block rounded-full px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.08em] ${status.tone}`}>
-                  {status.text}
-                </span>
-                {isRisk && <span className="mt-0.5 block text-[9px] text-[var(--on-dark-muted)]">Lower is better</span>}
-              </dt>
-            </div>
-          );
-        })}
-      </dl>
-      <div className="px-5 pb-4 pt-3.5">
-        <p className="eyebrow">Stop first</p>
-        <p className="mt-0.5 text-[13px] leading-snug">{noWidow(result.stop_doing[0].habit)}</p>
-        <p className="mt-2 font-mono text-[9px] leading-relaxed text-[var(--on-dark-muted)]">
-          AI cosmetic estimate · not medical advice
+          <ul className="no-scrollbar -mx-4 mt-auto flex gap-2 overflow-x-auto px-4">
+            {history.slice(0, 8).map((entry) => (
+              <li key={entry.id} className="shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onOpen(entry)}
+                  className="press flex min-h-[54px] min-w-[72px] flex-col items-center justify-center rounded-2xl border border-[var(--line)] px-3"
+                >
+                  <span className="text-[17px] font-semibold tabular-nums">{entry.result.clarity_index}</span>
+                  <span className="text-[11px] text-[var(--muted)]">{shortDate(entry.date)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p className="m-auto max-w-[26ch] text-center text-[14px] leading-relaxed text-[var(--muted)]">
+          {history ? "Your scores will appear here after your first scan." : "Loading your scans…"}
         </p>
-      </div>
+      )}
     </section>
   );
 }
 
-function StepList({
+function Trend({ history }: { history: Entry[] }) {
+  const scores = history.slice(0, 12).map((e) => e.result.clarity_index).reverse();
+  const points = scores
+    .map((s, i) => `${8 + (i * 304) / (scores.length - 1)},${88 - s * 0.8}`)
+    .join(" ");
+  return (
+    <figure className="card p-4">
+      <figcaption className={sectionTitle}>Clarity Score, last {scores.length} scans</figcaption>
+      <svg viewBox="0 0 320 96" className="mt-3 w-full" role="img" aria-label={`Scores from oldest to newest: ${scores.join(", ")}`}>
+        <path d="M8 8H312M8 48H312M8 88H312" stroke="#ECEAE4" fill="none" />
+        <polyline points={points} fill="none" stroke="#2D5A43" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        {points.split(" ").map((p, i) => {
+          const [x, y] = p.split(",");
+          return <circle key={i} cx={x} cy={y} r="3.5" fill="#FFFFFF" stroke="#2D5A43" strokeWidth="2" />;
+        })}
+      </svg>
+      <p className="mt-2 text-[12px] text-[var(--muted)]">Lighting and camera can move a score between scans.</p>
+    </figure>
+  );
+}
+
+function HistoryView({
+  history,
+  onOpen,
+  onClear,
+}: {
+  history: Entry[];
+  onOpen: (e: Entry) => void;
+  onClear: () => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  return (
+    <div className="space-y-3">
+      <h1 className="serif pt-2 text-[34px]">History</h1>
+      {history.length === 0 ? (
+        <p className="card p-5 text-[14px] text-[var(--muted)]">No scans saved on this device yet.</p>
+      ) : (
+        <>
+          {history.length > 1 && <Trend history={history} />}
+          <ul className="card divide-y divide-[var(--line)] overflow-hidden">
+            {history.map((entry, i) => {
+              const previous = history[i + 1];
+              return (
+                <li key={entry.id}>
+                  <button
+                    type="button"
+                    onClick={() => onOpen(entry)}
+                    className="flex min-h-[72px] w-full items-center gap-3 px-4 py-3 text-left active:bg-[#F6F5F0]"
+                  >
+                    <span className="serif w-11 shrink-0 text-[28px] tabular-nums">{entry.result.clarity_index}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[14px] font-medium">{entry.result.headline}</span>
+                      <span className="block text-[12px] tabular-nums text-[var(--muted)]">
+                        {longDate(entry.date)}
+                        {previous && ` · ${signed(entry.result.clarity_index - previous.result.clarity_index)} pts`}
+                      </span>
+                    </span>
+                    <Icon d={ICONS.chevron} className="h-4 w-4 shrink-0 text-[var(--muted)]" />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {confirming ? (
+            <div className="card p-4">
+              <p className="text-[14px]">Delete all saved scans and checkmarks from this device? This can’t be undone.</p>
+              <div className="mt-2 flex justify-end gap-4">
+                <button type="button" onClick={() => setConfirming(false)} className={`${quiet} px-3`}>
+                  Keep
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClear();
+                    setConfirming(false);
+                  }}
+                  className="press min-h-[44px] px-3 text-[14px] font-semibold text-[#A3261F]"
+                >
+                  Delete all
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button type="button" onClick={() => setConfirming(true)} className={`${quiet} w-full`}>
+              Clear history
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function RoutineList({
   prefix,
   steps,
   done,
@@ -522,184 +583,229 @@ function StepList({
 }: {
   prefix: string;
   steps: Step[];
-  done: Set<string>;
+  done: string[];
   onToggle: (key: string) => void;
 }) {
-  const count = steps.filter((_, i) => done.has(`${prefix}-${i}`)).length;
+  const count = steps.filter((_, i) => done.includes(`${prefix}-${i}`)).length;
   return (
-    <div>
-      <div className="mb-3 flex items-center gap-3 px-1">
-        <div className="h-1 flex-1 overflow-hidden rounded-full bg-[var(--hairline)]" aria-hidden="true">
-          <div className="bar h-full bg-[var(--accent)]" style={{ "--fill": count / steps.length } as CSSProperties} />
-        </div>
-        <span className="eyebrow tnum">
-          {count}/{steps.length} done
-        </span>
-      </div>
-      <ol className="space-y-2.5">
+    <>
+      <p className="px-1 text-[13px] tabular-nums text-[var(--muted)]" aria-live="polite">
+        {count} of {steps.length} done today
+      </p>
+      <ol className="card mt-2 divide-y divide-[var(--line)] overflow-hidden">
         {steps.map((s, i) => {
           const key = `${prefix}-${i}`;
-          const checked = done.has(key);
+          const checked = done.includes(key);
           return (
-            <li key={key} className="enter" style={delay(i * 50)}>
+            <li key={key}>
               <button
                 type="button"
                 role="checkbox"
                 aria-checked={checked}
                 onClick={() => onToggle(key)}
-                className="press card relative isolate block w-full overflow-hidden p-4 text-left"
+                className={`flex w-full items-start gap-3 p-4 text-left ${checked ? "bg-[var(--accent-wash)]" : ""}`}
               >
                 <span
-                  aria-hidden="true"
-                  className="wash absolute inset-0 -z-10 bg-[oklch(0.95_0.035_160)] shadow-[inset_0_0_0_1px_oklch(0.38_0.085_158/0.35)]"
-                />
-                <span className="flex items-start justify-between gap-3">
-                  <span aria-hidden="true" className="display tnum text-[44px] font-semibold text-[oklch(0.38_0.085_158/0.2)]">
-                    {two(i + 1)}
-                  </span>
-                  <span
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border ${
-                      checked
-                        ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--card)]"
-                        : "border-[oklch(0.76_0.012_260)]"
-                    }`}
-                  >
-                    <svg viewBox="0 0 24 24" className="h-4 w-4 translate-x-[0.5px]" fill="none" aria-hidden="true">
-                      <path
-                        className="draw"
-                        d="m5 12.5 4.5 4.5L19 7.5"
-                        stroke="currentColor"
-                        strokeWidth="2.4"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  </span>
+                  className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border ${
+                    checked ? "border-[var(--accent)] bg-[var(--accent)] text-white" : "border-[#B9B6AD]"
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" aria-hidden="true">
+                    <path className="draw" d="m5 12.5 4.5 4.5L19 7.5" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
                 </span>
-                <span className="eyebrow mt-1 block">{s.product}</span>
-                <span className="mt-1.5 inline-block max-w-full break-words rounded-xl bg-[var(--accent-wash)] px-3 py-1.5 text-[14px] font-semibold tracking-[-0.01em] text-[var(--accent)]">
-                  {s.active}
-                </span>
-                <span className="mt-2 block max-w-[60ch] break-words text-[13px] leading-relaxed text-[var(--muted)] [text-wrap:pretty]">
-                  {noWidow(s.how)}
+                <span className="min-w-0 flex-1 break-words">
+                  <span className="block text-[12px] text-[var(--muted)]">
+                    Step {i + 1} · {s.product}
+                  </span>
+                  <span className="block text-[16px] font-semibold">{s.active}</span>
+                  <span className="mt-0.5 block text-[13px] leading-relaxed text-[#5F5D57]">{noWidow(s.how)}</span>
                 </span>
               </button>
             </li>
           );
         })}
       </ol>
-    </div>
+    </>
   );
 }
 
-function Protocol({ result }: { result: ScanResult }) {
+type Tab = "am" | "pm" | "avoid";
+
+function ResultView({
+  entry,
+  photo,
+  saved,
+  done,
+  onToggle,
+  onBack,
+}: {
+  entry: Entry;
+  photo: string | null;
+  saved: boolean;
+  done: string[];
+  onToggle: (key: string) => void;
+  onBack: () => void;
+}) {
   const [tab, setTab] = useState<Tab>("am");
-  const [done, setDone] = useState<Set<string>>(() => new Set());
-  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const index = TABS.findIndex(([id]) => id === tab);
+  const [file, setFile] = useState<File | null>(null);
+  const [message, setMessage] = useState("");
+  const { result } = entry;
 
-  function toggle(key: string) {
-    setDone((previous) => {
-      const next = new Set(previous);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
-  }
+  useEffect(() => {
+    let live = true;
+    drawShareCard(entry).then(
+      (f) => live && setFile(f),
+      () => live && setMessage("This browser could not create the image."),
+    );
+    return () => {
+      live = false;
+    };
+  }, [entry]);
 
-  function onKeyDown(e: KeyboardEvent) {
-    const move = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-    if (!move) return;
-    e.preventDefault();
-    const next = (index + move + TABS.length) % TABS.length;
-    setTab(TABS[next][0]);
-    tabRefs.current[next]?.focus();
+  async function saveImage() {
+    if (!file) return;
+    setMessage("");
+    const touch = window.matchMedia("(pointer: coarse)").matches;
+    if (touch && navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+        return;
+      } catch (e) {
+        if ((e as Error).name === "AbortError") return;
+      }
+    }
+    downloadFile(file);
+    setMessage("Image downloaded.");
   }
 
   return (
-    <section className="pt-2">
-      <div className="sticky top-[calc(0.5rem+env(safe-area-inset-top))] z-10 mb-3">
-        <div role="tablist" aria-label="Protocol" onKeyDown={onKeyDown} className="dock rounded-full p-1">
-          <div className="relative grid grid-cols-3">
-            <span
-              aria-hidden="true"
-              className="absolute inset-y-0 left-0 w-1/3 rounded-full bg-[var(--accent)] shadow-[inset_0_1px_0_oklch(1_0_0/0.25)] transition-transform duration-500 ease-[cubic-bezier(0.22,1.35,0.36,1)]"
-              style={{ transform: `translateX(${index * 100}%)` }}
-            />
-            {TABS.map(([id, text], i) => (
-              <button
-                key={id}
-                ref={(el) => {
-                  tabRefs.current[i] = el;
-                }}
-                type="button"
-                role="tab"
-                id={`tab-${id}`}
-                aria-selected={tab === id}
-                aria-controls="protocol-panel"
-                tabIndex={tab === id ? 0 : -1}
-                onClick={() => setTab(id)}
-                className={`press relative min-h-[46px] rounded-full font-mono text-[11px] font-medium tracking-[0.04em] ${
-                  tab === id ? "text-[var(--card)]" : "text-[var(--ink)]"
-                }`}
-              >
-                {text}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
+    <div className="space-y-4">
+      <header className="flex items-center justify-between">
+        <button
+          type="button"
+          onClick={onBack}
+          aria-label="Back"
+          className="press card flex h-11 w-11 items-center justify-center !rounded-full"
+        >
+          <Icon d={ICONS.back} className="h-5 w-5 -translate-x-px" />
+        </button>
+        <p className="text-[14px] font-medium">{longDate(entry.date)}</p>
+        {photo ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={photo}
+            alt="Your selfie"
+            width={44}
+            height={44}
+            className="h-11 w-11 rounded-full object-cover"
+            style={{ viewTransitionName: "selfie" } as CSSProperties}
+          />
+        ) : (
+          <span className="w-11" />
+        )}
+      </header>
 
-      <div key={tab} id="protocol-panel" role="tabpanel" aria-labelledby={`tab-${tab}`}>
+      {!saved && (
+        <p role="alert" className="card p-4 text-[14px]">
+          This result couldn’t be saved on this device. Save the image before you leave.
+        </p>
+      )}
+
+      <section className="card flex flex-col items-center p-5 text-center">
+        <CountingRing score={result.clarity_index} />
+        <h1 className="serif mt-4 text-[26px]">{noWidow(result.headline)}</h1>
+        <p className="mt-2 text-[12px] text-[var(--muted)]">
+          {entry.goal} · {entry.skinFeel} skin · {entry.routine} routine
+        </p>
+      </section>
+
+      <dl className="card divide-y divide-[var(--line)] px-4">
+        {METRICS.map(([key, name, isRisk]) => (
+          <div key={key} className="py-3">
+            <div className="flex items-baseline justify-between gap-3">
+              <dt className="text-[15px] font-medium">
+                {name}
+                {isRisk && <span className="ml-2 text-[11px] font-normal text-[var(--muted)]">lower is better</span>}
+              </dt>
+              <dd className="serif text-[24px] tabular-nums">{result.metrics[key].score}</dd>
+            </div>
+            <div className="mt-1 h-1 overflow-hidden rounded-full bg-[var(--line)]" aria-hidden="true">
+              <div
+                className="h-full origin-left bg-[var(--accent)]"
+                style={{ transform: `scaleX(${result.metrics[key].score / 100})` }}
+              />
+            </div>
+            <dd className="mt-2 text-[13px] leading-relaxed text-[var(--muted)]">
+              {noWidow(result.metrics[key].observation)}
+            </dd>
+          </div>
+        ))}
+      </dl>
+
+      <button type="button" onClick={saveImage} disabled={!file} className={primary}>
+        <Icon d={ICONS.share} />
+        Save Image
+      </button>
+      {message && (
+        <p role="status" className="text-center text-[13px] text-[var(--muted)]">
+          {message}
+        </p>
+      )}
+
+      {result.see_professional && (
+        <p className="rounded-2xl border border-[#EBD9A8] bg-[#FFFBF0] p-4 text-[14px] leading-relaxed text-[#6B4E0E]">
+          {noWidow(result.see_professional)}
+        </p>
+      )}
+
+      <h2 className="serif pt-2 text-[24px]">Your routine</h2>
+      <Segments<Tab>
+        label="Routine"
+        options={[
+          ["am", "Morning"],
+          ["pm", "Evening"],
+          ["avoid", "Avoid"],
+        ]}
+        value={tab}
+        onChange={setTab}
+      />
+      <div key={tab} className="enter">
         {tab === "avoid" ? (
-          <ul className="space-y-2.5">
+          <ul className="card divide-y divide-[var(--line)] px-4">
             {result.stop_doing.map((s, i) => (
-              <li key={i} className="card enter p-4 text-[13px] leading-relaxed" style={delay(i * 50)}>
-                <span aria-hidden="true" className="display tnum block text-[44px] font-semibold text-[oklch(0.14_0.01_260/0.14)]">
-                  {two(i + 1)}
-                </span>
-                <h3 className="display mt-1 text-[18px] font-semibold !leading-tight">{noWidow(s.habit)}</h3>
-                <p className="mt-1.5 text-[var(--muted)]">{noWidow(s.why)}</p>
-                <p className="mt-3 rounded-2xl bg-[var(--accent-wash)] p-3">
-                  <span className="eyebrow block !text-[var(--accent)]">Instead</span>
+              <li key={i} className="py-4 text-[14px] leading-relaxed">
+                <h3 className="text-[16px] font-semibold">{noWidow(s.habit)}</h3>
+                <p className="mt-1 text-[var(--muted)]">{noWidow(s.why)}</p>
+                <p className="mt-2">
+                  <span className="font-semibold text-[var(--accent)]">Instead: </span>
                   {noWidow(s.instead)}
                 </p>
               </li>
             ))}
           </ul>
         ) : (
-          <StepList
+          <RoutineList
             prefix={tab}
             steps={tab === "am" ? result.am_routine : result.pm_routine}
             done={done}
-            onToggle={toggle}
+            onToggle={onToggle}
           />
         )}
       </div>
-    </section>
-  );
-}
 
-function Details({ result }: { result: ScanResult }) {
-  const rows = [
-    ...[
-      ["Redness / PIE", result.metrics.redness_pie.observation],
-      ["Texture & Pores", result.metrics.texture_pores.observation],
-      ["Hydration Barrier", result.metrics.hydration_barrier.observation],
-      ["Congestion Risk", result.metrics.congestion_risk.observation],
-    ],
-    ...result.timeline.map((t) => [t.weeks, t.expect]),
-  ];
-  return (
-    <Disclosure title="Observations & Timeline" meta="What we saw · what to expect">
-      <dl className="divide-y divide-[var(--hairline)]">
-        {rows.map(([term, text], i) => (
-          <div key={i} className="py-3">
-            <dt className="eyebrow tnum">{term}</dt>
-            <dd className="mt-1 text-[13px] leading-relaxed">{noWidow(text)}</dd>
-          </div>
-        ))}
-      </dl>
-    </Disclosure>
+      <Disclosure title="What to expect">
+        <dl className="divide-y divide-[var(--line)]">
+          {result.timeline.map((t, i) => (
+            <div key={i} className="py-3">
+              <dt className="text-[13px] font-semibold tabular-nums">{t.weeks}</dt>
+              <dd className="mt-1 text-[14px] leading-relaxed text-[var(--muted)]">{noWidow(t.expect)}</dd>
+            </div>
+          ))}
+        </dl>
+      </Disclosure>
+      <Notes items={result.cautions} />
+    </div>
   );
 }
 
@@ -709,32 +815,38 @@ export default function Page() {
     skinFeel: "Combo",
     routine: "Basic",
   });
+  const [view, setView] = useState<View>("scan");
   const [status, setStatus] = useState<Status>("idle");
   const [photo, setPhoto] = useState<string | null>(null);
-  const [result, setResult] = useState<ScanResult | null>(null);
+  const [history, setHistory] = useState<Entry[] | null>(null);
+  const [checks, setChecks] = useState<Checks>({ day: "", done: {} });
+  const [open, setOpen] = useState<{ entry: Entry; fresh: boolean; saved: boolean } | null>(null);
   const [error, setError] = useState("");
-  const [showPhoto, setShowPhoto] = useState(true);
-  const [copied, setCopied] = useState("");
   const cameraRef = useRef<HTMLInputElement>(null);
   const libraryRef = useRef<HTMLInputElement>(null);
   const requestRef = useRef<AbortController | null>(null);
-  const busy = status === "preparing" || status === "scanning";
+  const runRef = useRef(0);
+  const busy = status !== "idle";
 
-  useEffect(() => () => requestRef.current?.abort(), []);
-
-  function open(input: HTMLInputElement | null, e: MouseEvent<HTMLButtonElement>) {
-    const { top, height } = e.currentTarget.getBoundingClientRect();
-    const origin = Math.round(((top + height / 2) / window.innerHeight) * 100);
-    document.documentElement.style.setProperty("--origin-y", `${origin}%`);
-    input?.click();
-  }
+  useEffect(() => {
+    const sync = () => {
+      setHistory(loadHistory());
+      setChecks(loadChecks());
+    };
+    sync();
+    window.addEventListener("storage", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.removeEventListener("storage", sync);
+      document.removeEventListener("visibilitychange", sync);
+      requestRef.current?.abort();
+    };
+  }, []);
 
   async function scan(dataUrl: string) {
-    await morph(() => {
-      setStatus("scanning");
-      setError("");
-      window.scrollTo(0, 0);
-    });
+    const run = ++runRef.current;
+    setStatus("scanning");
+    setError("");
     const controller = new AbortController();
     requestRef.current = controller;
     try {
@@ -746,21 +858,31 @@ export default function Page() {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data) throw new Error(data?.error || "Analysis failed. Please try again.");
+      if (run !== runRef.current) return;
+
+      const entry: Entry = {
+        ...context,
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        date: new Date().toISOString(),
+        result: data as ScanResult,
+      };
+      if (!isEntry(entry)) throw new Error("The analysis was incomplete. Please try again.");
+      const next = [entry, ...loadHistory()].slice(0, HISTORY_LIMIT);
+      const saved = write(HISTORY_KEY, next);
       await morph(() => {
-        setResult(data as ScanResult);
-        setStatus("done");
-        window.scrollTo(0, 0);
-      });
-    } catch (e) {
-      if (controller.signal.aborted) return;
-      await morph(() => {
-        setError(
-          e instanceof TypeError
-            ? "Network error. Check your connection and retry."
-            : (e as Error).message,
-        );
+        setHistory(saved ? next : [entry, ...(history ?? [])]);
+        setOpen({ entry, fresh: true, saved });
         setStatus("idle");
       });
+      window.scrollTo(0, 0);
+    } catch (e) {
+      if (controller.signal.aborted || run !== runRef.current) return;
+      setError(
+        e instanceof TypeError
+          ? "Network error. Check your connection and retry."
+          : (e as Error).message,
+      );
+      setStatus("idle");
     }
   }
 
@@ -768,13 +890,13 @@ export default function Page() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
-    setResult(null);
+    const run = ++runRef.current;
     setPhoto(null);
     setError("");
-    setCopied("");
     setStatus("preparing");
     try {
       const dataUrl = await compress(file);
+      if (run !== runRef.current) return;
       setPhoto(dataUrl);
       await scan(dataUrl);
     } catch {
@@ -783,179 +905,160 @@ export default function Page() {
     }
   }
 
-  async function copy() {
-    if (!result) return;
+  function cancel() {
+    runRef.current++;
+    requestRef.current?.abort();
+    setStatus("idle");
+  }
+
+  function show(entry: Entry) {
+    setOpen({ entry, fresh: false, saved: true });
+    window.scrollTo(0, 0);
+  }
+
+  function go(next: View) {
+    setOpen(null);
+    setView(next);
+    window.scrollTo(0, 0);
+  }
+
+  function toggle(key: string) {
+    if (!open) return;
+    const current = loadChecks();
+    const unsaved = checks.day === current.day ? checks.done[open.entry.id] : undefined;
+    const list = current.done[open.entry.id] ?? unsaved ?? [];
+    const next: Checks = {
+      day: current.day,
+      done: {
+        ...current.done,
+        [open.entry.id]: list.includes(key) ? list.filter((k) => k !== key) : [...list, key],
+      },
+    };
+    write(CHECKS_KEY, next);
+    setChecks(next);
+  }
+
+  function clear() {
     try {
-      await navigator.clipboard.writeText(protocolText(result, context));
-      setCopied("Copied");
-    } catch {
-      setCopied("Copy blocked. Use Download.");
-    }
-  }
-
-  function download() {
-    if (!result) return;
-    const url = URL.createObjectURL(
-      new Blob([protocolText(result, context)], { type: "text/plain;charset=utf-8" }),
-    );
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "clearprotocol.txt";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  function reset() {
-    morph(() => {
-      setResult(null);
-      setPhoto(null);
-      setError("");
-      setCopied("");
-      setStatus("idle");
-      window.scrollTo(0, 0);
-    });
+      window.localStorage.removeItem(HISTORY_KEY);
+      window.localStorage.removeItem(CHECKS_KEY);
+    } catch {}
+    setHistory([]);
+    setChecks({ day: today(), done: {} });
   }
 
   return (
-    <main
-      onTouchStart={() => {}}
-      className="relative min-h-screen min-h-[100dvh] bg-[var(--canvas)] text-[var(--ink)]"
-    >
-      <div className="mx-auto w-full max-w-[430px] pb-[calc(1.5rem+env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[calc(0.75rem+env(safe-area-inset-top))]">
-        <input ref={cameraRef} type="file" accept="image/*" capture="user" onChange={onFile} className="hidden" />
-        <input ref={libraryRef} type="file" accept="image/*" onChange={onFile} className="hidden" />
+    <main onTouchStart={() => {}} className="min-h-screen min-h-[100dvh] bg-[var(--canvas)] text-[var(--ink)]">
+      <input ref={cameraRef} type="file" accept="image/*" capture="user" onChange={onFile} className="hidden" />
+      <input ref={libraryRef} type="file" accept="image/*" onChange={onFile} className="hidden" />
 
-        {busy ? (
-          <ScanOverlay photo={photo} />
-        ) : status === "done" && result ? (
-          <div className="space-y-3">
-            <ShareCard result={result} photo={showPhoto ? photo : null} />
-            <button
-              type="button"
-              onClick={() => setShowPhoto((v) => !v)}
-              className="press eyebrow min-h-[44px] w-full"
-            >
-              {showPhoto ? "Hide photo before sharing" : "Show photo on card"}
-            </button>
+      {busy && <ScanScreen photo={photo} onCancel={cancel} />}
 
-            {result.see_professional && (
-              <p className="rounded-3xl border border-[oklch(0.86_0.08_85)] bg-[oklch(0.98_0.02_85)] p-4 text-[13px] leading-relaxed text-[oklch(0.42_0.08_75)]">
-                {noWidow(result.see_professional)}
-              </p>
-            )}
-
-            <Protocol result={result} />
-            <Details result={result} />
-            <SafetyNotes cautions={result.cautions} />
-
-            <div className="grid grid-cols-2 gap-2 pt-2">
-              <button type="button" onClick={copy} className={secondary}>
-                <Icon d={ICONS.copy} />
-                Copy Protocol
-              </button>
-              <button type="button" onClick={download} className={secondary}>
-                <Icon d={ICONS.download} />
-                Download .txt
-              </button>
-            </div>
-            <p aria-live="polite" className="eyebrow mx-auto h-4 text-center">
-              {copied}
-            </p>
-            <button
-              type="button"
-              onClick={reset}
-              className="press min-h-[56px] w-full rounded-full bg-[var(--ink)] text-[15px] font-medium text-[var(--card)]"
-            >
-              New Scan
-            </button>
-          </div>
+      <div
+        className="mx-auto w-full max-w-[430px] pb-[calc(6rem+env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[calc(1rem+env(safe-area-inset-top))]"
+        aria-hidden={busy}
+      >
+        {open ? (
+          <ResultView
+            key={open.entry.id}
+            entry={open.entry}
+            photo={open.fresh ? photo : null}
+            saved={open.saved}
+            done={checks.day === today() ? (checks.done[open.entry.id] ?? []) : []}
+            onToggle={toggle}
+            onBack={() => setOpen(null)}
+          />
+        ) : view === "history" ? (
+          <HistoryView history={history ?? []} onOpen={show} onClear={clear} />
         ) : (
-          <div className="space-y-2">
-            <header className="flex h-6 items-center justify-between px-1">
-              <p className="text-[11px] font-semibold uppercase tracking-[0.28em]">ClearProtocol</p>
-              <p className="eyebrow">Skin &amp; Grooming</p>
+          <div className="space-y-3">
+            <header>
+              <p className="text-[14px] font-semibold text-[var(--accent)]">clearprotocol</p>
+              <h1 className="serif mt-1 text-[34px]">Know your skin, over&nbsp;time.</h1>
             </header>
 
-            <Viewfinder>
-              {error && (
-                <div
-                  role="alert"
-                  className="enter absolute inset-0 flex items-center gap-4 overflow-y-auto bg-[var(--obsidian)] p-4 text-[13px] leading-relaxed"
-                >
-                  {photo && <Selfie src={photo} alt="Selected selfie" className="w-[84px] shrink-0 rounded-2xl" />}
-                  <div className="min-w-0">
-                    <p className="eyebrow !text-[oklch(0.8_0.11_25)]">Scan not completed</p>
-                    <p className="mt-1">{noWidow(error)}</p>
-                    {photo && (
-                      <button
-                        type="button"
-                        onClick={() => scan(photo)}
-                        className="press frost mt-3 min-h-[44px] rounded-full px-4 font-medium"
-                      >
-                        Retry this photo
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </Viewfinder>
+            <ProgressCard history={history} onOpen={show} />
 
-            <div className="card space-y-0.5 p-1.5">
-              <ChipRow
-                title="Primary goal"
-                options={["Clear Breakouts", "Fade Red Marks", "Texture & Tone"] as const}
+            <section className="card space-y-2 p-3" aria-label="About your skin">
+              <Segments<Goal>
+                label="Primary goal"
+                options={same(["Clear Breakouts", "Fade Red Marks", "Texture & Tone"] as const)}
                 value={context.goal}
                 onChange={(goal) => setContext({ ...context, goal })}
               />
-              <ChipRow
-                title="Skin feel"
-                options={["Oily", "Dry", "Combo"] as const}
+              <Segments<SkinFeel>
+                label="Skin feel"
+                options={same(["Oily", "Dry", "Combo"] as const)}
                 value={context.skinFeel}
                 onChange={(skinFeel) => setContext({ ...context, skinFeel })}
               />
-              <ChipRow
-                title="Current routine"
-                options={["None", "Basic", "Heavy"] as const}
+              <Segments<Routine>
+                label="Current routine"
+                options={[
+                  ["None", "No routine"],
+                  ["Basic", "Basic"],
+                  ["Heavy", "Heavy"],
+                ]}
                 value={context.routine}
                 onChange={(routine) => setContext({ ...context, routine })}
               />
+            </section>
+
+            {error && (
+              <div role="alert" className="rounded-2xl border border-[#F1C9CC] bg-[#FFF5F5] p-4 text-[14px] text-[#8E1C27]">
+                <p>{noWidow(error)}</p>
+                {photo && (
+                  <button type="button" onClick={() => scan(photo)} className="press min-h-[44px] font-semibold underline">
+                    Retry this photo
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div>
+              <button type="button" onClick={() => cameraRef.current?.click()} className={primary}>
+                <Icon d={ICONS.camera} />
+                Take a photo
+              </button>
+              <button type="button" onClick={() => libraryRef.current?.click()} className={`${quiet} w-full`}>
+                Choose from library
+              </button>
             </div>
 
-            <div className="grid grid-cols-[1fr_auto_1fr] items-center pt-0.5">
-              <button
-                type="button"
-                onClick={(e) => open(libraryRef.current, e)}
-                className="press card flex h-14 w-14 flex-col items-center justify-center justify-self-center !rounded-full"
-                aria-label="Upload a photo"
-              >
-                <Icon d={ICONS.upload} className="h-5 w-5 -translate-y-px" />
-              </button>
-              <button
-                type="button"
-                onClick={(e) => open(cameraRef.current, e)}
-                aria-label="Take selfie and scan"
-                className="press flex h-[76px] w-[76px] items-center justify-center rounded-full bg-[var(--card)] p-[5px] [box-shadow:0_0_0_2px_var(--accent),0_12px_28px_-6px_oklch(0.38_0.085_158/0.55)]"
-              >
-                <span className="flex h-full w-full items-center justify-center rounded-full bg-[var(--ink)] text-[var(--card)]">
-                  <Icon d={ICONS.camera} className="h-7 w-7 -translate-y-px" />
-                </span>
-              </button>
-              <span className="eyebrow justify-self-center text-center" aria-hidden="true">
-                Tap to
-                <br />
-                scan
-              </span>
-            </div>
-
-            <p className="balance mx-auto text-center text-[11px] leading-snug text-[var(--muted)]">
-              {noWidow("Your photo is sent to Anthropic for analysis. This app does not save it.")}
+            <p className="mx-auto text-center text-[12px] leading-relaxed text-[var(--muted)]">
+              {noWidow("Your photo is sent to Anthropic for analysis and isn’t saved by this app. Results stay on this device.")}
             </p>
-            <SafetyNotes compact cautions={["Face a window and skip filters for a more consistent read."]} />
+            <Notes items={["Face a window and skip filters for a more consistent read."]} />
           </div>
         )}
       </div>
+
+      <nav
+        aria-label="Main"
+        className="fixed inset-x-0 bottom-0 z-20 border-t border-[var(--line)] bg-white/90 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl"
+      >
+        <div className="mx-auto grid max-w-[430px] grid-cols-2">
+          {(
+            [
+              ["scan", "Scan", ICONS.camera],
+              ["history", "History", ICONS.history],
+            ] as const
+          ).map(([id, text, icon]) => (
+            <button
+              key={id}
+              type="button"
+              aria-current={view === id ? "page" : undefined}
+              onClick={() => go(id)}
+              className={`press flex min-h-[56px] flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${
+                view === id ? "text-[var(--accent)]" : "text-[var(--muted)]"
+              }`}
+            >
+              <Icon d={icon} />
+              {text}
+            </button>
+          ))}
+        </div>
+      </nav>
     </main>
   );
 }
