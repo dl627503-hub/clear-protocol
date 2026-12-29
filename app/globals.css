@@ -5,36 +5,45 @@
 :root {
   color-scheme: light;
 
-  /* Warm alabaster, white and espresso carry the page. */
+  /* Gallery parchment, sunlit ivory and midnight charcoal carry the page. */
   --canvas: #faf8f5;
-  --surface: #ffffff;
-  --well: #efece6;
-  --line: #e3ded6;
-  --ink: #1c1917;
-  --taupe: #625a53;
+  --surface: #fffdf9;
+  --well: #f1ece4;
+  --line: #e6dfd4;
+  --ink: #141923;
+  --taupe: #5f5952;
 
-  /* Navy leads: actions, selection and the score card. */
-  --navy: #1d2a44;
-  --navy-track: #34415c;
-  --navy-wash: #eef0f6;
-  --on-navy-soft: #c3cbdc;
+  /* Midnight leads: actions, selection and the hero cards. */
+  --night: #141923;
+  --night-track: #2e3546;
+  --on-night-soft: #c3c8d4;
 
-  /* Olive is the sprinkle: streaks, actives and progress. */
+  /* Botanical emerald: healthy metrics, progress and done. */
+  --emerald: #1f513f;
+  --emerald-wash: #e4eee8;
+  --emerald-light: #a9d3bd;
+
+  /* Warm amber gold: moderate attention. */
+  --amber: #b87333;
+  --amber-ink: #8a531f;
+  --amber-wash: #f7ecdd;
+  --amber-light: #e9b77f;
+
+  /* Muted terracotta: active focus. */
+  --terra: #b84a39;
+  --terra-ink: #9c3a2b;
+  --terra-wash: #f9e9e4;
+  --terra-light: #f0a08f;
+
+  /* Olive is the sprinkle, kept for ingredient tags. */
   --olive: #586329;
   --olive-wash: #eef0de;
-  --olive-light: #c9d08f;
 
-  /* Sage means on track or done. Terracotta means look here. */
-  --sage: #2d5a43;
-  --sage-wash: #e6efe8;
-  --sage-light: #b4d3bc;
-  --terra: #b4533c;
-  --terra-ink: #9a4430;
-  --terra-wash: #f8ebe5;
-  --terra-light: #f0a58e;
-
-  --shadow: 0 1px 2px rgba(28, 25, 23, 0.04), 0 8px 24px -4px rgba(28, 25, 23, 0.06);
-  --shadow-lift: 0 2px 4px rgba(28, 25, 23, 0.06), 0 16px 40px -8px rgba(28, 25, 23, 0.16);
+  /* A lit top edge over three soft stops. */
+  --shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(20, 25, 35, 0.04), 0 4px 10px -3px rgba(20, 25, 35, 0.05),
+    0 18px 36px -20px rgba(20, 25, 35, 0.16);
+  --shadow-lift: 0 2px 4px rgba(20, 25, 35, 0.08), 0 8px 16px -6px rgba(20, 25, 35, 0.14),
+    0 22px 40px -14px rgba(20, 25, 35, 0.22);
 
   --spring: cubic-bezier(0.22, 1.35, 0.36, 1);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -81,7 +90,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--navy);
+    outline: 2px solid var(--night);
     outline-offset: 2px;
   }
 }
@@ -102,15 +111,17 @@
     box-shadow: var(--shadow);
   }
 
-  .card-navy {
-    background: radial-gradient(130% 90% at 100% 0%, #2b3a5c, transparent 65%), var(--navy);
+  .card-night {
+    background: radial-gradient(130% 80% at 100% 0%, #273149, transparent 62%),
+      radial-gradient(90% 60% at 0% 100%, rgba(31, 81, 63, 0.38), transparent 70%), var(--night);
     border-radius: 1.75rem;
     color: #ffffff;
-    box-shadow: 0 24px 48px -24px rgba(29, 42, 68, 0.55);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 2px 6px rgba(20, 25, 35, 0.14),
+      0 26px 48px -24px rgba(20, 25, 35, 0.6);
   }
 
-  .card-navy :focus-visible {
-    outline-color: var(--olive-light);
+  .card-night :focus-visible {
+    outline-color: var(--amber-light);
   }
 
   .well {
@@ -119,7 +130,7 @@
   }
 
   .frost {
-    background: rgba(255, 255, 255, 0.91);
+    background: rgba(255, 253, 249, 0.95);
     -webkit-backdrop-filter: blur(22px) saturate(1.5);
     backdrop-filter: blur(22px) saturate(1.5);
   }
@@ -139,7 +150,7 @@
   }
 
   .btn:active {
-    transform: scale(0.965);
+    transform: scale(0.98);
     transition-duration: 0.12s;
   }
 
@@ -147,10 +158,10 @@
     opacity: 0.4;
   }
 
-  .btn-navy {
-    background: var(--navy);
+  .btn-ink {
+    background: var(--night);
     color: var(--surface);
-    box-shadow: var(--shadow-lift);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), var(--shadow-lift);
   }
 
   .btn-soft {
@@ -160,13 +171,41 @@
     box-shadow: var(--shadow);
   }
 
+  /* The two actions inside the midnight hero. */
+  .btn-ivory {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: inset 0 -2px 0 rgba(20, 25, 35, 0.08), 0 10px 24px -10px rgba(0, 0, 0, 0.6);
+  }
+
+  .btn-ghost {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+  }
+
   .press {
     transition: transform 0.45s var(--spring);
   }
 
   .press:active {
-    transform: scale(0.965);
+    transform: scale(0.98);
     transition-duration: 0.12s;
+  }
+
+  .expander {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 0.45s var(--ease);
+  }
+
+  .expander[data-open="true"] {
+    grid-template-rows: 1fr;
+  }
+
+  .expander > * {
+    min-height: 0;
+    overflow: hidden;
   }
 
   .thumb {
