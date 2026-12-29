@@ -10,7 +10,6 @@ import type {
   Goal,
   Phase,
   ProgressComparison,
-  Quality,
   Question,
   Routine,
   ScanEvent,
@@ -21,6 +20,26 @@ import type {
   Zone,
   ZoneStatus,
 } from "./api/scan/route";
+import {
+  BUDGETS,
+  MEMORY_KEY,
+  buildMemoryContextSummary,
+  emptyMemory,
+  estimateMonthlyCost,
+  flagIrritant,
+  gentlerSubstitute,
+  irritantFor,
+  isFlagged,
+  loadSkinMemory,
+  recordScan,
+  recordUse,
+  saveSkinMemory,
+  unflagIrritant,
+  type CostEstimate,
+  type Irritant,
+  type SkinMemoryProfile,
+} from "../lib/skin-engine";
+import { analyzeAndPreparePhoto, photoStatus, type PreparedPhoto } from "../lib/vision-prep";
 
 /* ------------------------------------------------------------------ types */
 
@@ -30,10 +49,11 @@ type View = "scan" | "history";
 type Source = "camera" | "library";
 type Slot = "am" | "pm";
 type Tab = Slot | "avoid";
-type Shot = { dataUrl: string; quality: Quality };
-type Draft = Shot & { source: Source };
+type Shot = PreparedPhoto;
+/* `held` stops the automatic start after the user has cancelled or asked to retake. */
+type Draft = Shot & { source: Source; held?: boolean };
 type LegacyStep = { product: string; active: string; how: string };
-type StoredStep = Omit<Step, "usage"> & { usage?: string };
+type StoredStep = Omit<Step, "usage"> & { usage?: string; swapped_from?: string };
 type AnyStep = StoredStep | LegacyStep;
 type ZoneKey = keyof ScanResult["zone_analysis"];
 type StoredZone = Omit<Zone, "status"> & { status?: ZoneStatus };
@@ -49,7 +69,8 @@ type Dossier =
   | "concerns"
   | "natural_features"
   | "photo_note"
-  | "clarifying_questions";
+  | "clarifying_questions"
+  | "compatibility_notes";
 type StoredResult = Pick<ScanResult, Core> &
   Partial<Pick<ScanResult, Dossier>> & {
     zone_analysis?: Record<ZoneKey, StoredZone>;
@@ -66,13 +87,23 @@ type Entry = {
   id: string;
   date: string;
   scale?: number;
-  quality?: Quality;
   before?: number;
   answers?: Answer[];
   result: StoredResult;
 };
 type Checks = { day: string; done: Record<string, string[]> };
 type Log = Record<string, { am?: boolean; pm?: boolean }>;
+/* Enough to put a routine back after a swap. */
+type Swap = {
+  id: string;
+  am: AnyStep[];
+  pm: AnyStep[];
+  notes: string[];
+  done: string[];
+  irritant: Irritant;
+  wasFlagged: boolean;
+  message: string;
+};
 
 /* -------------------------------------------------------------- constants */
 
@@ -88,7 +119,6 @@ const GOALS: readonly Goal[] = [
 ];
 const FEELS: readonly SkinFeel[] = ["Oily", "Dry", "Combo", "Sensitive"];
 const ROUTINES: readonly Routine[] = ["None", "Basic", "Heavy"];
-const BUDGETS: readonly Budget[] = ["Essential", "Clinical", "Prestige"];
 const LEGACY_BUDGETS: Record<string, Budget> = { Drugstore: "Essential", Luxury: "Prestige" };
 const BUDGET_HINTS: Record<Budget, string> = {
   Essential: "Widely available drugstore brands.",
@@ -100,8 +130,8 @@ const FILTERS: readonly (readonly [Filter, string])[] = [
   ["Niacinamide-Free", "No niacinamide"],
   ["Benzoyl-Peroxide-Free", "No benzoyl peroxide"],
   ["Acid/Retinoid-Free", "No exfoliating or azelaic acids, no retinoids"],
-  ["Fungal-Acne Safe", "Best effort: skips common oils, esters and ferments"],
-  ["Pregnancy/Nursing Safe", "Skips retinoids and other flagged actives. Still ask your provider"],
+  ["Fungal-Acne Safe", "Skips common oils, esters and ferments"],
+  ["Pregnancy/Nursing Safe", "Strict: skips retinoids, salicylic acid and more. Still ask your provider"],
 ];
 const DEFAULT_CONTEXT: Context = {
   goal: "Breakouts & Congestion",
@@ -137,23 +167,11 @@ const TIER_LABEL: Record<Tier, string> = {
   severe: "Needs attention",
 };
 
-const QUALITY: Record<Quality, { label: string; hint: string }> = {
-  optimal: { label: "Optimal Natural Light", hint: "Bright and sharp enough to read well." },
-  dim: {
-    label: "Dim Light — Results May Be Conservative",
-    hint: "Face a window and retake for a fuller read.",
-  },
-  soft: {
-    label: "Low Sharpness — Retake Recommended",
-    hint: "Wipe the lens, hold still and tap your face to focus.",
-  },
-};
-
 const ZONES: readonly (readonly [ZoneKey, string, RegExp])[] = [
-  ["forehead_tzone", "Forehead & T-Zone", /forehead|t.?zone|nose|brow|temple/i],
-  ["cheeks_midface", "Cheeks & Mid-Face", /cheek|mid/i],
-  ["jawline_chin", "Jawline & Chin", /jaw|chin|mouth|lip|neck|beard|mustache/i],
-  ["under_eye", "Under-Eye Area", /eye/i],
+  ["forehead_tzone", "Forehead", /forehead|t.?zone|nose|brow|temple/i],
+  ["cheeks_midface", "Cheeks", /cheek|mid/i],
+  ["jawline_chin", "Jawline", /jaw|chin|mouth|lip|neck|beard|mustache/i],
+  ["under_eye", "Under-Eye", /eye/i],
 ];
 
 const ZONE_PATHS: Record<ZoneKey, string[]> = {
@@ -185,84 +203,6 @@ const PHASES = [
   ["weeks_2_4", "Weeks 2–4", "Active Adaptation & Purge Check", "Stay Consistent"],
   ["weeks_5_8", "Weeks 5–8", "Visible Clarity & Tone Results", "Protect Long-Term"],
 ] as const;
-
-/* ------------------------------------------------------------ photo check */
-
-function inspect(source: HTMLCanvasElement): Quality {
-  const width = Math.min(512, source.width);
-  const height = Math.max(1, Math.round((source.height * width) / source.width));
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return "optimal";
-  ctx.drawImage(source, 0, 0, width, height);
-  const { data } = ctx.getImageData(0, 0, width, height);
-
-  const luma = new Float32Array(width * height);
-  const histogram = new Uint32Array(256);
-  let total = 0;
-  for (let i = 0; i < luma.length; i++) {
-    const y = 0.2126 * data[i * 4] + 0.7152 * data[i * 4 + 1] + 0.0722 * data[i * 4 + 2];
-    luma[i] = y;
-    histogram[Math.min(255, y | 0)]++;
-    total += y;
-  }
-
-  // Highlights, not average skin luminance, so deeper skin tones are not read as a dim room.
-  let highlight = 255;
-  for (let seen = 0; highlight > 0; highlight--) {
-    seen += histogram[highlight];
-    if (seen >= luma.length * 0.05) break;
-  }
-  if (highlight < 120 || (total / luma.length < 55 && highlight < 160)) return "dim";
-
-  // Variance of the Laplacian per tile. Only the most detailed tiles count, so smooth skin is not "soft".
-  const left = Math.max(1, Math.floor(width * 0.15));
-  const top = Math.max(1, Math.floor(height * 0.1));
-  const tileWidth = Math.floor((width * 0.7) / 8);
-  const tileHeight = Math.floor((height * 0.75) / 8);
-  const scores: number[] = [];
-  for (let row = 0; row < 8; row++) {
-    for (let column = 0; column < 8; column++) {
-      let sum = 0;
-      let squares = 0;
-      let count = 0;
-      for (let y = top + row * tileHeight; y < Math.min(height - 1, top + (row + 1) * tileHeight); y++) {
-        for (let x = left + column * tileWidth; x < Math.min(width - 1, left + (column + 1) * tileWidth); x++) {
-          const i = y * width + x;
-          const edge = 4 * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - width] - luma[i + width];
-          sum += edge;
-          squares += edge * edge;
-          count++;
-        }
-      }
-      if (count) scores.push(squares / count - (sum / count) ** 2);
-    }
-  }
-  const best = scores.sort((a, b) => b - a).slice(0, 8);
-  const detail = best.reduce((a, b) => a + b, 0) / Math.max(1, best.length);
-  return detail < 90 ? "soft" : "optimal";
-}
-
-async function prepare(file: File): Promise<Shot> {
-  const url = URL.createObjectURL(file);
-  try {
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    const scale = Math.min(1, 1024 / img.naturalWidth, 2048 / img.naturalHeight);
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(img.naturalWidth * scale);
-    canvas.height = Math.round(img.naturalHeight * scale);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas is unavailable.");
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    return { dataUrl: canvas.toDataURL("image/jpeg", 0.85), quality: inspect(canvas) };
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
 
 /* ---------------------------------------------------------------- storage */
 
@@ -355,6 +295,22 @@ function loadLog(): Log {
   const stored = read(STREAK_KEY);
   return stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Log) : {};
 }
+
+/* Scans saved before skin memory existed still set the baseline and latest score. */
+function loadMemory(history: Entry[]): SkinMemoryProfile {
+  const stored = loadSkinMemory(window.localStorage);
+  if (stored.baseline) return stored;
+  return history
+    .filter((e) => e.scale === SCALE)
+    .reverse()
+    .reduce(
+      (memory, e) => recordScan(memory, { id: e.id, score: e.result.clarity_index, date: e.date, scale: SCALE }),
+      stored,
+    );
+}
+
+const detailed = (steps: AnyStep[]): Step[] =>
+  steps.flatMap((s) => ("step_title" in s ? [{ ...s, usage: s.usage ?? "" }] : []));
 
 function checkIn(log: Log, checks: Checks, slot: Slot): Log {
   const next = { ...log };
@@ -464,13 +420,20 @@ async function morph(update: () => void): Promise<void> {
 
 const INK = {
   canvas: "#FAF8F5",
-  surface: "#FFFEFC",
-  well: "#EFEDE6",
-  line: "#DEDAD3",
-  ink: "#140E0A",
-  taupe: "#5E564F",
-  sage: "#1D5133",
-  terra: "#BA5434",
+  surface: "#FFFFFF",
+  well: "#EFECE6",
+  line: "#E3DED6",
+  ink: "#1C1917",
+  taupe: "#625A53",
+  sage: "#2D5A43",
+  terra: "#B4533C",
+  navy: "#1D2A44",
+  onNavy: "#FFFFFF",
+  onNavySoft: "#C3CBDC",
+  navyTrack: "#34415C",
+  sageLight: "#B4D3BC",
+  terraLight: "#F0A58E",
+  oliveLight: "#C9D08F",
 };
 
 function wrap(ctx: CanvasRenderingContext2D, text: string, width: number, maxLines: number) {
@@ -542,16 +505,21 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
     wrap(ctx, value, 920, 2).forEach((line, i) => text(line, x, y + i * 62, font, INK.ink, align));
   };
   const { result } = entry;
+  const onNavy = result.clarity_index >= 80 ? INK.sageLight : INK.terraLight;
   const tone = result.clarity_index >= 80 ? INK.sage : INK.terra;
+  const heading = (value: string, x: number, y: number, align: CanvasTextAlign) => {
+    ctx.font = `400 50px ${serif}`;
+    wrap(ctx, value, 880, 2).forEach((line, i) => text(line, x, y + i * 60, `400 50px ${serif}`, INK.onNavy, align));
+  };
   const ring = (cx: number, cy: number, r: number) => {
     ctx.lineCap = "round";
     ctx.lineWidth = 18;
-    ctx.strokeStyle = INK.well;
+    ctx.strokeStyle = INK.navyTrack;
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.stroke();
     if (result.clarity_index > 0) {
-      ctx.strokeStyle = tone;
+      ctx.strokeStyle = onNavy;
       ctx.beginPath();
       ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * result.clarity_index) / 100);
       ctx.stroke();
@@ -560,19 +528,18 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
 
   ctx.fillStyle = INK.canvas;
   ctx.fillRect(0, 0, 1080, 1350);
-  const light = ctx.createRadialGradient(540, -140, 0, 540, -140, 860);
-  light.addColorStop(0, "rgba(255, 240, 214, 0.85)");
-  light.addColorStop(1, "rgba(250, 248, 245, 0)");
-  ctx.fillStyle = light;
-  ctx.fillRect(0, 0, 1080, 760);
+  rounded(ctx, 40, 40, 1000, 850, 56);
+  ctx.fillStyle = INK.navy;
+  ctx.fill();
 
-  text("clearprotocol", 80, 122, `400 50px ${serif}`);
-  text(longDate(entry.date), 1000, 120, `400 28px ${sans}`, INK.taupe, "right");
-  ctx.fillStyle = INK.line;
-  ctx.fillRect(80, 156, 920, 2);
+  text("clearprotocol", 96, 130, `400 50px ${serif}`, INK.onNavy);
+  text(longDate(entry.date), 984, 128, `400 28px ${sans}`, INK.onNavySoft, "right");
+  ctx.fillStyle = INK.oliveLight;
+  rounded(ctx, 96, 156, 72, 6, 3);
+  ctx.fill();
 
   if (image) {
-    const box = { x: 80, y: 196, w: 440, h: 560 };
+    const box = { x: 96, y: 200, w: 420, h: 520 };
     const scale = Math.max(box.w / image.naturalWidth, box.h / image.naturalHeight);
     const w = image.naturalWidth * scale;
     const h = image.naturalHeight * scale;
@@ -581,17 +548,17 @@ async function drawShareCard(entry: Entry, selfie: string | null): Promise<File>
     ctx.clip();
     ctx.drawImage(image, box.x + (box.w - w) / 2, box.y + (box.h - h) / 2, w, h);
     ctx.restore();
-    ring(772, 414, 168);
-    text(String(result.clarity_index), 772, 460, `400 140px ${serif}`, INK.ink, "center");
-    text("Clarity Index", 772, 650, `500 30px ${sans}`, INK.taupe, "center");
-    text(TIER_LABEL[tierOf(result)], 772, 712, `400 40px ${serif}`, tone, "center");
-    paragraph(result.headline, 80, 836, `400 52px ${serif}`, "left");
+    ring(762, 402, 158);
+    text(String(result.clarity_index), 762, 446, `400 134px ${serif}`, INK.onNavy, "center");
+    text("Clarity Index", 762, 624, `500 30px ${sans}`, INK.onNavySoft, "center");
+    text(TIER_LABEL[tierOf(result)], 762, 686, `400 40px ${serif}`, onNavy, "center");
+    heading(result.headline, 96, 794, "left");
   } else {
-    ring(540, 420, 196);
-    text(String(result.clarity_index), 540, 458, `400 170px ${serif}`, INK.ink, "center");
-    text("Clarity Index", 540, 526, `500 28px ${sans}`, INK.taupe, "center");
-    text(TIER_LABEL[tierOf(result)], 540, 700, `400 36px ${serif}`, tone, "center");
-    paragraph(result.headline, 540, 782, `400 54px ${serif}`, "center");
+    ring(540, 410, 184);
+    text(String(result.clarity_index), 540, 446, `400 166px ${serif}`, INK.onNavy, "center");
+    text("Clarity Index", 540, 512, `500 28px ${sans}`, INK.onNavySoft, "center");
+    text(TIER_LABEL[tierOf(result)], 540, 674, `400 38px ${serif}`, onNavy, "center");
+    heading(result.headline, 540, 752, "center");
   }
 
   METRICS.forEach(([key, name, isRisk], i) => {
@@ -682,6 +649,7 @@ const overline = "text-[13px] font-semibold text-[var(--taupe)]";
 const soft = "text-[14px] leading-relaxed text-[var(--taupe)]";
 const heading = "display text-[26px]";
 
+/* Sits on the navy score card, so it uses the light accents. */
 function CountingRing({ score }: { score: number }) {
   const [value, setValue] = useState(0);
   const length = 2 * Math.PI * 54;
@@ -703,7 +671,7 @@ function CountingRing({ score }: { score: number }) {
   return (
     <div role="img" aria-label={`Clarity Index ${score} out of 100`} className="relative h-[184px] w-[184px]">
       <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90" aria-hidden="true">
-        <circle cx="60" cy="60" r="54" fill="none" strokeWidth="5" style={{ stroke: "var(--well)" }} />
+        <circle cx="60" cy="60" r="54" fill="none" strokeWidth="5" style={{ stroke: "var(--navy-track)" }} />
         <circle
           cx="60"
           cy="60"
@@ -714,12 +682,12 @@ function CountingRing({ score }: { score: number }) {
           strokeDasharray={length}
           strokeDashoffset={length * (1 - value / 100)}
           opacity={value > 0 ? 1 : 0}
-          style={{ stroke: scoreTone(score) }}
+          style={{ stroke: score >= 80 ? "var(--sage-light)" : "var(--terra-light)" }}
         />
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center" aria-hidden="true">
         <span className="display text-[64px]">{Math.round(value)}</span>
-        <span className="text-[12px] text-[var(--taupe)]">Clarity Index</span>
+        <span className="text-[12px] text-[var(--on-navy-soft)]">Clarity Index</span>
       </div>
     </div>
   );
@@ -746,7 +714,7 @@ function Segmented<T extends string>({
     >
       <span
         aria-hidden="true"
-        className="thumb absolute bottom-1 left-1 top-1 rounded-xl bg-[var(--surface)] shadow-[0_1px_3px_rgba(28,25,23,0.14)]"
+        className="thumb absolute bottom-1 left-1 top-1 rounded-xl bg-[var(--navy)] shadow-[0_2px_8px_rgba(29,42,68,0.28)]"
         style={{ width: `calc((100% - 0.5rem) / ${options.length})`, transform: `translateX(${index * 100}%)` }}
       />
       {options.map(([id, name]) => (
@@ -756,7 +724,7 @@ function Segmented<T extends string>({
           aria-pressed={id === value}
           onClick={() => onChange(id)}
           className={`press relative min-h-[44px] px-1 text-[13px] font-semibold leading-tight ${
-            id === value ? "text-[var(--ink)]" : "text-[var(--taupe)]"
+            id === value ? "text-[var(--surface)]" : "text-[var(--taupe)]"
           }`}
         >
           {name}
@@ -836,6 +804,10 @@ function Portrait({ src, children }: { src: string; children?: ReactNode }) {
   );
 }
 
+const AUTO_START_MS = 1600;
+
+/* The measured badge appears as soon as the photo is taken. A clean read starts on its own;
+   a problem waits so the user can retake first. */
 function ReviewScreen({
   draft,
   onAnalyze,
@@ -847,12 +819,28 @@ function ReviewScreen({
   onRetake: () => void;
   onClose: () => void;
 }) {
-  const { label, hint } = QUALITY[draft.quality];
-  const good = draft.quality === "optimal";
-  const retakeFirst = draft.quality === "soft";
+  const { label, tone, pause } = photoStatus(draft.telemetry);
+  const [held, setHeld] = useState(Boolean(draft.held));
+  const auto = !pause && !held;
   const retake = draft.source === "camera" ? "Retake Photo" : "Choose Another";
+  const analyze = useRef(onAnalyze);
+
+  useEffect(() => {
+    analyze.current = onAnalyze;
+  });
+  useEffect(() => {
+    if (!auto) return;
+    const timer = setTimeout(() => analyze.current(), AUTO_START_MS);
+    return () => clearTimeout(timer);
+  }, [auto, draft.dataUrl]);
+
+  function again() {
+    setHeld(true);
+    onRetake();
+  }
+
   return (
-    <Stage title="Check your photo" onClose={onClose}>
+    <Stage title="Photo check" onClose={onClose}>
       <Portrait src={draft.dataUrl}>
         <p
           role="status"
@@ -861,28 +849,37 @@ function ReviewScreen({
           <span
             aria-hidden="true"
             className="h-2.5 w-2.5 shrink-0 rounded-full"
-            style={{ background: good ? "var(--sage)" : "var(--terra)" }}
+            style={{ background: tone === "good" ? "var(--sage)" : tone === "note" ? "var(--olive)" : "var(--terra)" }}
           />
           {label}
         </p>
       </Portrait>
-      <p className={`mt-4 text-center ${soft}`}>{noWidow(hint)}</p>
-      <p className="mt-1 text-center text-[12px] text-[var(--taupe)]">
-        {noWidow("Brightness and sharpness are checked on your phone. Nothing has been sent yet.")}
+      <p className={`mt-4 text-center ${soft}`}>{noWidow(draft.telemetry.userHint)}</p>
+      {auto && (
+        <div className="mx-auto mt-3 h-1 w-full max-w-[180px] overflow-hidden rounded-full bg-[var(--well)]" aria-hidden="true">
+          <div className="countdown h-full w-full rounded-full bg-[var(--olive)]" style={vars({ "--ms": `${AUTO_START_MS}ms` })} />
+        </div>
+      )}
+      <p className="mt-2 text-center text-[12px] text-[var(--taupe)]">
+        {noWidow(
+          auto
+            ? "Checked on your phone. Sending for analysis now."
+            : "Checked on your phone. Nothing has been sent yet.",
+        )}
       </p>
       <div className="mt-auto space-y-2 pt-4">
-        <button type="button" onClick={retakeFirst ? onRetake : onAnalyze} className="btn btn-ink w-full">
-          {retakeFirst ? retake : "Analyze Photo"}
+        <button type="button" onClick={pause ? again : onAnalyze} className="btn btn-navy w-full">
+          {pause ? retake : "Analyze Now"}
         </button>
-        <button type="button" onClick={retakeFirst ? onAnalyze : onRetake} className="btn btn-soft w-full">
-          {retakeFirst ? "Analyze Anyway" : retake}
+        <button type="button" onClick={pause ? onAnalyze : again} className="btn btn-soft w-full">
+          {pause ? "Analyze Anyway" : retake}
         </button>
       </div>
     </Stage>
   );
 }
 
-function ScanScreen({ photo, onCancel }: { photo: string | null; onCancel: () => void }) {
+function ScanScreen({ shot, onCancel }: { shot: Shot | null; onCancel: () => void }) {
   const [progress, setProgress] = useState(0);
   const [step, setStep] = useState(0);
 
@@ -893,25 +890,44 @@ function ScanScreen({ photo, onCancel }: { photo: string | null; onCancel: () =>
       start ||= now;
       const seconds = (now - start) / 1000;
       setProgress(0.92 * (1 - Math.exp(-seconds / 7)));
-      setStep(seconds > 6 ? 2 : seconds > 2.5 ? 1 : 0);
+      setStep(seconds > 7 ? 2 : seconds > 2.5 ? 1 : 0);
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, []);
 
-  const steps = ["Reading your photo", "Separating light from skin", "Scoring clarity"];
+  const t = shot?.telemetry;
+  const allowance = !t
+    ? "Separating light from skin"
+    : t.glareDetected
+      ? "Allowing for glare"
+      : t.lightingQuality !== "optimal"
+        ? "Allowing for the lighting"
+        : t.colorCast !== "neutral"
+          ? "Correcting for the color cast"
+          : "Separating light from skin";
+  const steps = ["Reading your photo", allowance, "Scoring clarity"];
+
+  const status = (
+    <div className="frost-in absolute inset-0 flex flex-col items-center justify-end p-6">
+      <p role="status" key={step} className="enter display text-center text-[26px]">
+        {steps[step]}
+      </p>
+      <div className="mt-4 h-1 w-full max-w-[220px] overflow-hidden rounded-full bg-white/70" aria-hidden="true">
+        <div className="h-full w-full origin-left rounded-full bg-[var(--navy)]" style={{ transform: `scaleX(${progress})` }} />
+      </div>
+    </div>
+  );
 
   return (
     <Stage title="Analyzing" onClose={onCancel}>
-      {photo && <Portrait src={photo} />}
-      <div className="mx-auto mt-8 h-1 w-full max-w-[280px] overflow-hidden rounded-full bg-[var(--well)]" aria-hidden="true">
-        <div className="h-full w-full origin-left rounded-full bg-[var(--sage)]" style={{ transform: `scaleX(${progress})` }} />
-      </div>
-      <p role="status" key={step} className="enter display mt-5 text-center text-[24px]">
-        {steps[step]}
-      </p>
-      <p className="mt-2 text-center text-[13px] text-[var(--taupe)]">Your score appears first, then your routine.</p>
+      {shot ? (
+        <Portrait src={shot.dataUrl}>{status}</Portrait>
+      ) : (
+        <div className="relative mt-4 h-[320px]">{status}</div>
+      )}
+      <p className="mt-5 text-center text-[13px] text-[var(--taupe)]">Your score appears first, then your routine.</p>
     </Stage>
   );
 }
@@ -942,60 +958,58 @@ function Week({ log }: { log: Log }) {
   );
 }
 
-function Journey({ history, log, onOpen }: { history: Entry[] | null; log: Log; onOpen: (e: Entry) => void }) {
-  const latest = history?.[0];
-  const comparable = latest ? history!.filter((e) => e.scale === latest.scale) : [];
+function StreakPill({ history, log, onOpen }: { history: Entry[]; log: Log; onOpen: (e: Entry) => void }) {
+  const latest = history[0];
+  const comparable = history.filter((e) => e.scale === latest.scale);
   const baseline = comparable[comparable.length - 1];
-  const delta = latest && baseline.id !== latest.id ? latest.result.clarity_index - baseline.result.clarity_index : null;
+  const delta = baseline.id !== latest.id ? latest.result.clarity_index - baseline.result.clarity_index : null;
   const streak = streakOf(log);
+  const progress =
+    delta === null
+      ? comparable.length < history.length
+        ? "New scoring baseline"
+        : "Your baseline"
+      : delta === 0
+        ? "Level with baseline"
+        : `${delta > 0 ? "Up" : "Down"} ${Math.abs(delta)} from baseline`;
 
   return (
-    <section className="card rise p-5" style={vars({ "--i": 1 })} aria-label="Your skin journey">
-      <div className="flex items-center justify-between gap-3">
-        <h2 className={overline}>Your skin journey</h2>
-        <p
-          className={`rounded-full px-3 py-1 text-[12px] font-semibold tabular-nums ${
-            streak ? "bg-[var(--sage-wash)] text-[var(--sage)]" : "bg-[var(--well)] text-[var(--taupe)]"
-          }`}
-        >
-          {streak ? `${streak}-day streak` : "No streak yet"}
-        </p>
-      </div>
-      {latest ? (
-        <button type="button" onClick={() => onOpen(latest)} className="press mt-3 flex min-h-[72px] w-full items-center gap-4 text-left">
-          <span className="display text-[68px]" style={{ color: scoreTone(latest.result.clarity_index) }}>
-            {latest.result.clarity_index}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[14px] font-semibold tabular-nums">
-              {delta === null
-                ? comparable.length < history!.length
-                  ? "New scoring baseline"
-                  : "Your baseline"
-                : delta === 0
-                  ? "Level with your baseline"
-                  : `${delta > 0 ? "Up" : "Down"} ${Math.abs(delta)} ${Math.abs(delta) === 1 ? "point" : "points"} from baseline`}
-            </span>
-            <span className="block text-[12px] text-[var(--taupe)]">Clarity Index on {shortDate(latest.date)}</span>
-          </span>
-          <Icon d={ICONS.chevron} className="h-4 w-4 shrink-0 text-[var(--taupe)]" />
-        </button>
-      ) : (
-        <p className={`my-4 ${soft}`}>
-          {history ? "Your first scan sets the baseline you’ll measure against." : "Loading your scans…"}
-        </p>
-      )}
-      <div className="mt-3 border-t border-[var(--line)] pt-4">
-        <Week log={log} />
-        <p className="mt-3 text-[12px] text-[var(--taupe)]">
-          {noWidow("Top half is your morning, bottom half your evening. One checked step keeps the streak.")}
-        </p>
-      </div>
-    </section>
+    <button
+      type="button"
+      onClick={() => onOpen(latest)}
+      className="card press rise flex min-h-[64px] w-full items-center gap-3 !rounded-full p-2 pr-4 text-left"
+      style={vars({ "--i": 1 })}
+      aria-label={`${streak ? `${streak}-day streak` : "No streak yet"}. Clarity Index ${latest.result.clarity_index}, ${progress}. Open your latest scan.`}
+    >
+      <span className="display flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--navy)] text-[20px] text-[var(--surface)]">
+        {latest.result.clarity_index}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-semibold tabular-nums">{progress}</span>
+        <span className="block text-[12px] text-[var(--taupe)]">Last scan {shortDate(latest.date)}</span>
+      </span>
+      <span
+        className={`shrink-0 rounded-full px-3 py-1.5 text-[12px] font-semibold tabular-nums ${
+          streak ? "bg-[var(--olive-wash)] text-[var(--olive)]" : "bg-[var(--well)] text-[var(--taupe)]"
+        }`}
+      >
+        {streak ? `${streak}-day streak` : "No streak yet"}
+      </span>
+    </button>
   );
 }
 
-function FilterPanel({ selected, onChange }: { selected: Filter[]; onChange: (f: Filter[]) => void }) {
+function FilterPanel({
+  selected,
+  harsh,
+  onChange,
+  onForget,
+}: {
+  selected: Filter[];
+  harsh: Irritant[];
+  onChange: (f: Filter[]) => void;
+  onForget: (key: string) => void;
+}) {
   const title = selected.length
     ? `Allergens & Safety Filters (${selected.length} on)`
     : "Allergens & Safety Filters";
@@ -1011,7 +1025,7 @@ function FilterPanel({ selected, onChange }: { selected: Filter[]; onChange: (f:
                 onChange={() =>
                   onChange(selected.includes(id) ? selected.filter((f) => f !== id) : [...selected, id])
                 }
-                className="h-5 w-5 shrink-0 accent-[var(--sage)]"
+                className="h-5 w-5 shrink-0 accent-[var(--navy)]"
               />
               <span>
                 <span className="block text-[14px] font-semibold">{id}</span>
@@ -1021,8 +1035,28 @@ function FilterPanel({ selected, onChange }: { selected: Filter[]; onChange: (f:
           </li>
         ))}
       </ul>
+      {harsh.length > 0 && (
+        <div className="border-t border-[var(--line)] py-3">
+          <p className="text-[14px] font-semibold">Marked too harsh</p>
+          <p className="text-[12px] text-[var(--taupe)]">Left out of new routines. Tap one to allow it again.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {harsh.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => onForget(item.key)}
+                aria-label={`Allow ${item.label} again`}
+                className="press flex min-h-[44px] items-center gap-2 rounded-full bg-[var(--terra-wash)] px-4 text-[13px] font-semibold text-[var(--terra-ink)]"
+              >
+                {item.label}
+                <Icon d={ICONS.close} className="h-3.5 w-3.5" />
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <p className="border-t border-[var(--line)] py-3 text-[12px] text-[var(--taupe)]">
-        Filters guide the AI and are not a guarantee. Check every ingredient list.
+        {noWidow("Routine steps are checked by ingredient name. Read each product’s full ingredient list too.")}
       </p>
     </Disclosure>
   );
@@ -1200,10 +1234,12 @@ function CompareView({
 
 function HistoryView({
   history,
+  log,
   onOpen,
   onClear,
 }: {
   history: Entry[];
+  log: Log;
   onOpen: (e: Entry) => void;
   onClear: () => void;
 }) {
@@ -1258,6 +1294,13 @@ function HistoryView({
       ) : (
         <>
           <Trend history={history} />
+          <section className="card p-5" aria-label="This week">
+            <h2 className={`${overline} mb-3`}>This week’s check-ins</h2>
+            <Week log={log} />
+            <p className="mt-3 text-[12px] text-[var(--taupe)]">
+              {noWidow("Top half is your morning, bottom half your evening. One checked step keeps the streak.")}
+            </p>
+          </section>
           {picking && (
             <p role="status" className="enter rounded-2xl bg-[var(--sage-wash)] px-4 py-3 text-[14px] font-semibold text-[var(--sage)]">
               {picks.length ? "Now tap one more scan." : "Tap any two scans to compare."}
@@ -1307,7 +1350,7 @@ function HistoryView({
           {confirming ? (
             <div className="card enter p-4">
               <p className="text-[14px] leading-relaxed">
-                Delete all saved scans, checkmarks, streak and settings from this device? This can’t be undone.
+                Delete all saved scans, checkmarks, streak, skin memory and settings from this device? This can’t be undone.
               </p>
               <div className="mt-2 flex justify-end gap-2">
                 <button type="button" onClick={() => setConfirming(false)} className={quiet}>
@@ -1341,7 +1384,7 @@ function HistoryView({
 function Hero({ entry, photo, covered }: { entry: Entry; photo: string | null; covered: boolean }) {
   const { result } = entry;
   return (
-    <section className="card rise p-5">
+    <section className="card-navy rise p-5">
       <div className="flex items-center gap-3">
         {photo && (
           // eslint-disable-next-line @next/next/no-img-element
@@ -1355,11 +1398,11 @@ function Hero({ entry, photo, covered }: { entry: Entry; photo: string | null; c
           />
         )}
         <div className="min-w-0">
-          <p className="text-[15px] font-semibold" style={{ color: scoreTone(result.clarity_index) }}>
+          <p className="text-[15px] font-semibold" style={{ color: result.clarity_index >= 80 ? "var(--sage-light)" : "var(--terra-light)" }}>
             {TIER_LABEL[tierOf(result)]}
           </p>
-          <p className="text-[13px] leading-snug text-[var(--taupe)]">{entry.goal}</p>
-          <p className="text-[13px] leading-snug text-[var(--taupe)]">{entry.skinFeel} skin</p>
+          <p className="text-[13px] leading-snug text-[var(--on-navy-soft)]">{entry.goal}</p>
+          <p className="text-[13px] leading-snug text-[var(--on-navy-soft)]">{entry.skinFeel} skin</p>
         </div>
       </div>
 
@@ -1377,24 +1420,24 @@ function Hero({ entry, photo, covered }: { entry: Entry; photo: string | null; c
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-[13px] font-semibold">
                   {name}
-                  {isRisk && <span className="font-normal text-[var(--taupe)]"> (lower is better)</span>}
+                  {isRisk && <span className="font-normal text-[var(--on-navy-soft)]"> (lower is better)</span>}
                 </span>
                 <span className="display text-[20px]">
                   {score}
                   <span className="sr-only">{good ? ", on track" : ", focus area"}</span>
                 </span>
               </div>
-              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--well)]" aria-hidden="true">
+              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[var(--navy-track)]" aria-hidden="true">
                 <div
                   className="grow h-full rounded-full"
-                  style={vars({ width: `${score}%`, background: good ? "var(--sage)" : "var(--terra)", "--i": i })}
+                  style={vars({ width: `${score}%`, background: good ? "var(--sage-light)" : "var(--terra-light)", "--i": i })}
                 />
               </div>
             </li>
           );
         })}
       </ul>
-      <p className="mt-4 text-[12px] text-[var(--taupe)]">Sage is on track. Terracotta is worth your attention.</p>
+      <p className="mt-4 text-[12px] text-[var(--on-navy-soft)]">Sage is on track. Terracotta is worth your attention.</p>
     </section>
   );
 }
@@ -1409,9 +1452,9 @@ function RefineCard({
   const [picked, setPicked] = useState<Record<number, string>>({});
   const answers = questions.flatMap((q, i) => (picked[i] ? [{ question: q.question, answer: picked[i] }] : []));
   return (
-    <section className="card rise space-y-5 p-5" style={vars({ "--i": 1 })} aria-label="Clarify and recalculate">
+    <section className="card rise space-y-5 p-5" style={vars({ "--i": 1 })} aria-label="Refine your audit">
       <div>
-        <h2 className={heading}>Help us read it right</h2>
+        <h2 className={heading}>Refine Your Audit</h2>
         <p className={`mt-1 ${soft}`}>A photo can’t tell everything. Answer what you can.</p>
       </div>
       {questions.map((q, i) => (
@@ -1426,7 +1469,7 @@ function RefineCard({
                 onClick={() => setPicked({ ...picked, [i]: option })}
                 className={`press min-h-[44px] rounded-full border px-4 text-[13px] font-semibold ${
                   picked[i] === option
-                    ? "border-[var(--sage)] bg-[var(--sage)] text-[var(--surface)]"
+                    ? "border-[var(--navy)] bg-[var(--navy)] text-[var(--surface)]"
                     : "border-[var(--line)] bg-[var(--surface)]"
                 }`}
               >
@@ -1436,8 +1479,8 @@ function RefineCard({
           </div>
         </fieldset>
       ))}
-      <button type="button" disabled={!answers.length} onClick={() => onSubmit(answers)} className="btn btn-ink w-full">
-        Update Score & Routine
+      <button type="button" disabled={!answers.length} onClick={() => onSubmit(answers)} className="btn btn-navy w-full">
+        Recalculate Score & Routine
       </button>
     </section>
   );
@@ -1535,7 +1578,7 @@ function ZoneExplorer({ result }: { result: StoredResult }) {
             aria-pressed={key === selected}
             onClick={() => setSelected(key)}
             className={`press flex min-h-[48px] items-center gap-2 rounded-2xl border px-3 text-left text-[12.5px] font-semibold leading-tight ${
-              key === selected ? "border-[var(--ink)]" : "border-[var(--line)]"
+              key === selected ? "border-[var(--navy)] bg-[var(--navy-wash)]" : "border-[var(--line)]"
             }`}
           >
             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: STATUS_STYLE[zoneStatus(result, key)].color }} />
@@ -1595,12 +1638,14 @@ function StepCard({
   budget,
   checked,
   onToggle,
+  onSwap,
 }: {
   step: AnyStep;
   number: number;
   budget?: Budget;
   checked: boolean;
   onToggle: () => void;
+  onSwap?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const detailed = "step_title" in step ? step : null;
@@ -1632,23 +1677,38 @@ function StepCard({
         <div className="min-w-0 flex-1">
           {detailed && <p className="text-[12px] text-[var(--taupe)]">{detailed.vehicle_type}</p>}
           <h3 className={`text-[16px] font-semibold leading-snug ${checked ? "text-[var(--sage)]" : ""}`}>{title}</h3>
-          <p className="mt-2 inline-block rounded-full bg-[var(--sage-wash)] px-2.5 py-1 text-[12px] font-semibold leading-snug text-[var(--sage)]">
+          <p className="mt-2 inline-block rounded-full bg-[var(--olive-wash)] px-2.5 py-1 text-[12px] font-semibold leading-snug text-[var(--olive)]">
             {stepActive(step)}
           </p>
           <p className="mt-2 text-[14px] leading-relaxed">{noWidow(usage)}</p>
+          {detailed?.swapped_from && (
+            <p className="mt-1.5 text-[12px] font-semibold text-[var(--navy)]">Gentler swap for {detailed.swapped_from}</p>
+          )}
         </div>
       </div>
       {detailed && (
         <>
-          <button
-            type="button"
-            onClick={() => setExpanded(!expanded)}
-            aria-expanded={expanded}
-            className="flex min-h-[48px] w-full items-center justify-between border-t border-[var(--line)] px-4 text-[13px] font-semibold text-[var(--taupe)] active:bg-[var(--well)]"
-          >
-            Formula & Science Details
-            <Icon d={ICONS.down} className={`thumb h-4 w-4 ${expanded ? "rotate-180" : ""}`} />
-          </button>
+          <div className="flex items-stretch border-t border-[var(--line)]">
+            <button
+              type="button"
+              onClick={() => setExpanded(!expanded)}
+              aria-expanded={expanded}
+              className="flex min-h-[48px] flex-1 items-center justify-between gap-2 px-4 text-[13px] font-semibold text-[var(--taupe)] active:bg-[var(--well)]"
+            >
+              Formula & Science
+              <Icon d={ICONS.down} className={`thumb h-4 w-4 ${expanded ? "rotate-180" : ""}`} />
+            </button>
+            {onSwap && (
+              <button
+                type="button"
+                onClick={onSwap}
+                aria-label={`Too harsh, swap step ${number}: ${title}`}
+                className="min-h-[48px] shrink-0 border-l border-[var(--line)] px-4 text-[13px] font-semibold text-[var(--terra-ink)] active:bg-[var(--terra-wash)]"
+              >
+                Too Harsh / Swap
+              </button>
+            )}
+          </div>
           {expanded && (
             <div className="enter space-y-3 px-4 pb-4">
               <Field title="Mechanism of action">{detailed.mechanism}</Field>
@@ -1736,6 +1796,9 @@ function Protocol({
   failed,
   onRetry,
   onToggle,
+  onSwap,
+  swapped,
+  onUndo,
 }: {
   result: StoredResult;
   budget?: Budget;
@@ -1746,6 +1809,9 @@ function Protocol({
   failed: boolean;
   onRetry?: () => void;
   onToggle: (key: string) => void;
+  onSwap: (slot: Slot, index: number) => void;
+  swapped: string;
+  onUndo: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("am");
   const keys = (slot: Slot) => (slot === "am" ? result.am_routine : result.pm_routine).map((_, i) => `${slot}-${i}`);
@@ -1777,7 +1843,7 @@ function Protocol({
             aria-valuenow={completed}
             className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--well)]"
           >
-            <div className="fill h-full w-full rounded-full bg-[var(--sage)]" style={{ transform: `scaleX(${ratio})` }} />
+            <div className="fill h-full w-full rounded-full bg-[var(--olive)]" style={{ transform: `scaleX(${ratio})` }} />
           </div>
           <p className="shrink-0 text-[12px] font-semibold tabular-nums">
             {completed} of {relevant.length}
@@ -1792,6 +1858,15 @@ function Protocol({
             ? `${streak}-day streak. Check off steps as you go.`
             : "Check off a step to start your streak."}
       </p>
+
+      {swapped && (
+        <div role="status" className="enter mb-3 flex items-center gap-3 rounded-2xl bg-[var(--navy)] py-2 pl-4 pr-2 text-[var(--surface)]">
+          <p className="flex-1 py-1 text-[13px] leading-snug">{noWidow(swapped)}</p>
+          <button type="button" onClick={onUndo} className="press min-h-[44px] shrink-0 rounded-xl px-3 text-[13px] font-semibold text-[var(--olive-light)]">
+            Undo
+          </button>
+        </div>
+      )}
 
       {planning && !result.am_routine.length && tab !== "avoid" && (
         <div role="status" className="space-y-2">
@@ -1831,11 +1906,26 @@ function Protocol({
                 budget={budget}
                 checked={done.includes(`${tab}-${i}`)}
                 onToggle={() => onToggle(`${tab}-${i}`)}
+                onSwap={planning ? undefined : () => onSwap(tab, i)}
               />
             ))}
           </ol>
         )}
       </div>
+
+      {tab !== "avoid" && !!result.compatibility_notes?.length && (
+        <div className="mt-2.5">
+          <Disclosure title="Compatibility checks">
+            <ul className="divide-y divide-[var(--line)]">
+              {result.compatibility_notes.map((note) => (
+                <li key={note} className={`py-3 ${soft}`}>
+                  {noWidow(note)}
+                </li>
+              ))}
+            </ul>
+          </Disclosure>
+        </div>
+      )}
     </section>
   );
 }
@@ -1905,7 +1995,7 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
               checked={includePhoto}
               disabled={!photo}
               onChange={() => setIncludePhoto(!includePhoto)}
-              className="h-5 w-5 shrink-0 accent-[var(--sage)]"
+              className="h-5 w-5 shrink-0 accent-[var(--navy)]"
             />
             Include my selfie
           </label>
@@ -1916,7 +2006,7 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
           </p>
         </div>
       </div>
-      <button type="button" onClick={share} disabled={!ready} className="btn btn-ink mt-4 w-full">
+      <button type="button" onClick={share} disabled={!ready} className="btn btn-navy mt-4 w-full">
         <Icon d={ICONS.share} />
         Share Card
       </button>
@@ -1929,14 +2019,71 @@ function ShareSection({ entry, photo }: { entry: Entry; photo: string | null }) 
   );
 }
 
-function Deeper({ entry }: { entry: Entry }) {
+function CostTable({ cost }: { cost: CostEstimate }) {
+  return (
+    <div className="py-4">
+      <h3 className="text-[15px] font-semibold">Monthly cost estimate</h3>
+      <dl className="mt-2 space-y-1.5">
+        {BUDGETS.map((tier) => (
+          <div
+            key={tier}
+            className={`flex items-baseline justify-between rounded-2xl border px-3.5 py-2.5 ${
+              tier === cost.selected ? "border-[var(--navy)] bg-[var(--navy-wash)]" : "border-[var(--line)]"
+            }`}
+          >
+            <dt className="text-[13px] font-semibold">
+              {tier}
+              {tier === cost.selected && <span className="font-normal text-[var(--taupe)]"> (your budget)</span>}
+            </dt>
+            <dd className="display text-[19px]">
+              ${cost.tiers[tier].low}–{cost.tiers[tier].high}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <p className="mt-2 text-[12px] text-[var(--taupe)]">
+        {noWidow("A rough US range for one month of these product types. Not live prices.")}
+      </p>
+    </div>
+  );
+}
+
+function Deeper({ entry, budget }: { entry: Entry; budget: Budget }) {
   const { result } = entry;
   const profile = result.skin_profile_summary;
   const roadmap: Record<string, Phase> | undefined = result.roadmap;
   const clear = tierOf(result) === "clear";
+  const am = detailed(result.am_routine);
+  const pm = detailed(result.pm_routine);
+  /* Worked out from the routine on screen, so it follows any swap. */
+  const cost = am.length || pm.length ? estimateMonthlyCost(am, pm, entry.budget ?? budget) : null;
+  const plan = roadmap ? `8-Week ${clear ? "Maintenance " : ""}Roadmap` : result.timeline?.length ? "What to expect" : "";
   return (
     <>
-      <Disclosure title="Skin profile">
+      {(plan || cost) && (
+        <Disclosure title={plan ? (cost ? `${plan} & Monthly Cost` : plan) : "Monthly cost estimate"}>
+          <div className="divide-y divide-[var(--line)]">
+            {cost && <CostTable cost={cost} />}
+            {roadmap
+              ? PHASES.map(([key, when, name, upkeep]) => (
+                  <div key={key} className="space-y-2 py-4">
+                    <h3 className="text-[15px] font-semibold">{when}</h3>
+                    <p className="!mt-0 text-[13px] text-[var(--taupe)]">{clear ? upkeep : name}</p>
+                    <Field title="Expect">{roadmap[key].expect}</Field>
+                    <Field title="Do">{roadmap[key].do_this}</Field>
+                    <Field title="Watch for">{roadmap[key].watch_for}</Field>
+                  </div>
+                ))
+              : result.timeline?.map((t, i) => (
+                  <div key={i} className="py-3">
+                    <Field title={t.weeks}>{t.expect}</Field>
+                  </div>
+                ))}
+          </div>
+        </Disclosure>
+      )}
+
+      <Disclosure title="Skin profile & habits">
         <div className="space-y-4 py-4">
           {profile && (
             <>
@@ -1952,33 +2099,8 @@ function Deeper({ entry }: { entry: Entry }) {
             </Field>
           ))}
         </div>
-      </Disclosure>
-
-      {(roadmap || !!result.timeline?.length) && (
-        <Disclosure title={roadmap ? `8-Week ${clear ? "Maintenance" : "Transformation"} Roadmap` : "What to expect"}>
-          <ol className="divide-y divide-[var(--line)]">
-            {roadmap
-              ? PHASES.map(([key, when, name, upkeep]) => (
-                  <li key={key} className="space-y-2 py-4">
-                    <h3 className="text-[15px] font-semibold">{when}</h3>
-                    <p className="!mt-0 text-[13px] text-[var(--taupe)]">{clear ? upkeep : name}</p>
-                    <Field title="Expect">{roadmap[key].expect}</Field>
-                    <Field title="Do">{roadmap[key].do_this}</Field>
-                    <Field title="Watch for">{roadmap[key].watch_for}</Field>
-                  </li>
-                ))
-              : result.timeline?.map((t, i) => (
-                  <li key={i} className="py-3">
-                    <Field title={t.weeks}>{t.expect}</Field>
-                  </li>
-                ))}
-          </ol>
-        </Disclosure>
-      )}
-
-      {!!result.lifestyle_factors?.length && (
-        <Disclosure title="Daily Lifestyle & Habit Protocol">
-          <ul className="divide-y divide-[var(--line)]">
+        {!!result.lifestyle_factors?.length && (
+          <ul className="divide-y divide-[var(--line)] border-t border-[var(--line)]">
             {result.lifestyle_factors.map((f, i) => (
               <li key={i} className="py-3.5">
                 <h3 className="text-[15px] font-semibold">{f.title}</h3>
@@ -1987,8 +2109,8 @@ function Deeper({ entry }: { entry: Entry }) {
               </li>
             ))}
           </ul>
-        </Disclosure>
-      )}
+        )}
+      </Disclosure>
 
       <Notes
         items={[
@@ -2014,7 +2136,15 @@ function ResultView({
   onRetry,
   onToggle,
   onBack,
+  budget,
+  onSwap,
+  swapped,
+  onUndo,
 }: {
+  budget: Budget;
+  onSwap: (slot: Slot, index: number) => void;
+  swapped: string;
+  onUndo: () => void;
   entry: Entry;
   photo: string | null;
   saved: boolean;
@@ -2107,11 +2237,14 @@ function ResultView({
         failed={Boolean(problem)}
         onRetry={photo ? onRetry : undefined}
         onToggle={onToggle}
+        onSwap={onSwap}
+        swapped={swapped}
+        onUndo={onUndo}
       />
 
       <ShareSection entry={entry} photo={photo} />
 
-      <Deeper entry={entry} />
+      <Deeper entry={entry} budget={budget} />
     </div>
   );
 }
@@ -2131,6 +2264,8 @@ export default function Page() {
   const [readingId, setReadingId] = useState("");
   const [problem, setProblem] = useState<{ id: string; text: string }>({ id: "", text: "" });
   const [error, setError] = useState("");
+  const [memory, setMemory] = useState<SkinMemoryProfile>(emptyMemory);
+  const [swap, setSwap] = useState<Swap | null>(null);
   const photos = useRef(new Map<string, Shot>());
   const cameraRef = useRef<HTMLInputElement>(null);
   const libraryRef = useRef<HTMLInputElement>(null);
@@ -2149,10 +2284,12 @@ export default function Page() {
           write(STREAK_KEY, streaks);
         }
       }
+      const stored = loadHistory();
       setLog(streaks);
       setChecks(current);
-      setHistory(loadHistory());
+      setHistory(stored);
       setContext(loadPrefs());
+      setMemory(loadMemory(stored));
     };
     sync();
     window.addEventListener("storage", sync);
@@ -2183,6 +2320,13 @@ export default function Page() {
     return saved;
   }
 
+  /* Reads the latest copy first, so another tab's changes are kept. */
+  function remember(change: (current: SkinMemoryProfile) => SkinMemoryProfile) {
+    const next = change(loadMemory(loadHistory()));
+    saveSkinMemory(window.localStorage, next);
+    setMemory(next);
+  }
+
   function resetChecks(id: string) {
     const current = loadChecks();
     delete current.done[id];
@@ -2196,6 +2340,7 @@ export default function Page() {
     const controller = new AbortController();
     requestRef.current = controller;
     if (base) setDraft(null);
+    setSwap(null);
     setStatus("scanning");
     setError("");
     setProblem({ id: "", text: "" });
@@ -2212,6 +2357,7 @@ export default function Page() {
     const id = base?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const date = base?.date ?? new Date().toISOString();
     const previous = loadHistory().find((e) => e.scale === SCALE && e.id !== id && e.date < date);
+    const recall = buildMemoryContextSummary({ ...loadMemory(loadHistory()), streak: streakOf(loadLog()) });
     let entry: Entry | null = null;
 
     function reveal(result: StoredResult) {
@@ -2220,7 +2366,6 @@ export default function Page() {
         id,
         date,
         scale: SCALE,
-        quality: shot.quality,
         answers: answers.length ? answers : base?.answers,
         before: answers.length ? base?.result.clarity_index : base?.before,
         result,
@@ -2258,6 +2403,7 @@ export default function Page() {
           setReadingId("");
           if (entry) update(data);
           else reveal({ ...data, ...empty });
+          recordReading();
           return;
         }
         case "routine":
@@ -2276,13 +2422,23 @@ export default function Page() {
       }
     }
 
+    /* Whatever score history kept joins the skin memory, even if the read stopped partway. */
+    function recordReading() {
+      const kept = loadHistory().find((e) => e.id === id);
+      if (!kept || kept.scale !== SCALE) return;
+      remember((current) =>
+        recordScan(current, { id, score: kept.result.clarity_index, date, scale: SCALE }),
+      );
+    }
+
     try {
       const res = await fetch("/api/scan", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          image: shot.dataUrl.split(",")[1],
-          quality: shot.quality,
+          image: shot.base64,
+          telemetry: shot.telemetry,
+          memorySummary: recall,
           ...settings,
           previous: summarize(previous),
           refine: base?.result.tier && {
@@ -2322,6 +2478,7 @@ export default function Page() {
       const latest = entry as Entry | null;
       if (base?.result.am_routine.length && latest && !latest.result.am_routine.length) save(base, false);
       if (run === runRef.current) {
+        recordReading();
         setPlanningId("");
         setReadingId("");
         setStatus("idle");
@@ -2339,7 +2496,7 @@ export default function Page() {
     setError("");
     setStatus("preparing");
     try {
-      const shot = await prepare(file);
+      const shot = await analyzeAndPreparePhoto(file);
       if (run !== runRef.current) return;
       setDraft({ ...shot, source });
       setStatus("review");
@@ -2355,6 +2512,7 @@ export default function Page() {
     requestRef.current?.abort();
     setPlanningId("");
     setReadingId("");
+    if (draft) setDraft({ ...draft, held: true });
     setStatus(draft ? "review" : "idle");
   }
 
@@ -2392,6 +2550,105 @@ export default function Page() {
     setLog(streaks);
     write(CHECKS_KEY, next);
     write(STREAK_KEY, streaks);
+
+    const [slot, index] = key.split("-");
+    const step = (slot === "am" ? open.entry.result.am_routine : open.entry.result.pm_routine)[Number(index)];
+    const [used] = step ? detailed([step]) : [];
+    if (used) {
+      remember((current) => ({
+        ...recordUse(current, used, dayKey(new Date()), next.done[open.entry.id].includes(key)),
+        streak: streakOf(streaks),
+      }));
+    }
+  }
+
+  /* Shows an edited scan even when the device refused to store it. */
+  function amend(entry: Entry) {
+    save(entry, false);
+    setOpen((current) => (current?.entry.id === entry.id ? { ...current, entry } : current));
+  }
+
+  function writeChecks(id: string, list: string[]) {
+    const current = loadChecks();
+    const next: Checks = { day: current.day, done: { ...current.done, [id]: list } };
+    setChecks(next);
+    write(CHECKS_KEY, next);
+  }
+
+  /* "Too harsh": remember the ingredient and replace it everywhere in this routine. */
+  function swapStep(slot: Slot, index: number) {
+    if (!open) return;
+    const { entry } = open;
+    const routines = { am: entry.result.am_routine, pm: entry.result.pm_routine };
+    const [target] = detailed([routines[slot][index]]);
+    if (!target) return;
+
+    const irritant = irritantFor(target, new Date().toISOString());
+    const known = loadMemory(loadHistory()).flagged_irritants;
+    const flagged = [...known.filter((f) => f.key !== irritant.key), irritant];
+    const rules = {
+      filters: [...new Set([...(entry.filters ?? []), ...context.filters])],
+      flagged,
+      tier: entry.result.tier,
+    };
+    const checked = loadChecks().done[entry.id] ?? [];
+    const kept: string[] = [];
+    let replacement = "";
+    let stayed = false;
+
+    const [am, pm] = (["am", "pm"] as const).map((window) => {
+      const steps = routines[window];
+      const out: AnyStep[] = [];
+      steps.forEach((step, i) => {
+        const [candidate] = detailed([step]);
+        const pressed = window === slot && i === index;
+        if (!candidate || !(pressed || isFlagged(candidate, [irritant]))) {
+          if (checked.includes(`${window}-${i}`)) kept.push(`${window}-${out.length}`);
+          out.push(step);
+          return;
+        }
+        const others = detailed(steps.filter((_, n) => n !== i));
+        const gentler = gentlerSubstitute(candidate, others, rules);
+        if (gentler) {
+          if (pressed) replacement = gentler.active_ingredient;
+          out.push({ ...gentler, swapped_from: irritant.label });
+        } else if (/spf|sunscreen/i.test(`${candidate.step_title} ${candidate.vehicle_type} ${candidate.active_ingredient}`)) {
+          /* A morning without sunscreen is worse than one that needs a different brand. */
+          stayed = true;
+          out.push(step);
+        }
+      });
+      return out;
+    });
+
+    const message = stayed
+      ? `${irritant.label} noted. No other sunscreen fits your filters, so it stays. Try another brand.`
+      : replacement
+        ? `${irritant.label} marked too harsh. Swapped in ${replacement}.`
+        : `${irritant.label} marked too harsh and removed. No gentler stand-in fits here.`;
+    const notes = entry.result.compatibility_notes ?? [];
+    setSwap({
+      id: entry.id,
+      am: routines.am,
+      pm: routines.pm,
+      notes,
+      done: checked,
+      irritant,
+      wasFlagged: known.some((f) => f.key === irritant.key),
+      message,
+    });
+    remember((current) => flagIrritant(current, irritant));
+    amend({ ...entry, result: { ...entry.result, am_routine: am, pm_routine: pm, compatibility_notes: [message, ...notes] } });
+    writeChecks(entry.id, kept);
+  }
+
+  function undoSwap() {
+    if (!open || swap?.id !== open.entry.id) return;
+    const result = { ...open.entry.result, am_routine: swap.am, pm_routine: swap.pm, compatibility_notes: swap.notes };
+    amend({ ...open.entry, result });
+    writeChecks(swap.id, swap.done);
+    if (!swap.wasFlagged) remember((current) => unflagIrritant(current, swap.irritant.key));
+    setSwap(null);
   }
 
   function clear() {
@@ -2402,8 +2659,10 @@ export default function Page() {
     setReadingId("");
     setDraft(null);
     try {
-      [HISTORY_KEY, CHECKS_KEY, STREAK_KEY, PREFS_KEY].forEach((key) => window.localStorage.removeItem(key));
+      [HISTORY_KEY, CHECKS_KEY, STREAK_KEY, PREFS_KEY, MEMORY_KEY].forEach((key) => window.localStorage.removeItem(key));
     } catch {}
+    setMemory(emptyMemory());
+    setSwap(null);
     setHistory([]);
     setChecks({ day: today(), done: {} });
     setLog({});
@@ -2433,7 +2692,7 @@ export default function Page() {
         />
       )}
       {status === "scanning" && (
-        <ScanScreen photo={draft?.dataUrl ?? activePhoto?.dataUrl ?? null} onCancel={cancelScan} />
+        <ScanScreen shot={draft ?? activePhoto} onCancel={cancelScan} />
       )}
 
       <div
@@ -2455,10 +2714,17 @@ export default function Page() {
             onRefine={(answers) => scan(activePhoto!, open.entry, answers)}
             onRetry={() => scan(activePhoto!, open.entry)}
             onToggle={toggle}
-            onBack={() => setOpen(null)}
+            budget={context.budget}
+            onSwap={swapStep}
+            swapped={swap?.id === open.entry.id ? swap.message : ""}
+            onUndo={undoSwap}
+            onBack={() => {
+              setOpen(null);
+              setSwap(null);
+            }}
           />
         ) : view === "history" ? (
-          <HistoryView history={history ?? []} onOpen={show} onClear={clear} />
+          <HistoryView history={history ?? []} log={log} onOpen={show} onClear={clear} />
         ) : (
           <div className="space-y-4">
             <header className="rise px-1">
@@ -2469,7 +2735,7 @@ export default function Page() {
               </p>
             </header>
 
-            <Journey history={history} log={log} onOpen={show} />
+            {!!history?.length && <StreakPill history={history} log={log} onOpen={show} />}
 
             <section className="card rise space-y-5 p-4" style={vars({ "--i": 2 })} aria-label="About your skin">
               <fieldset>
@@ -2483,7 +2749,7 @@ export default function Page() {
                       onClick={() => choose({ goal })}
                       className={`press min-h-[48px] rounded-2xl border px-3 py-1.5 text-left text-[12.5px] font-semibold leading-tight ${
                         context.goal === goal
-                          ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)]"
+                          ? "border-[var(--navy)] bg-[var(--navy)] text-[var(--surface)]"
                           : "border-[var(--line)] bg-[var(--surface)]"
                       }`}
                     >
@@ -2516,7 +2782,12 @@ export default function Page() {
               </div>
             </section>
 
-            <FilterPanel selected={context.filters} onChange={(filters) => choose({ filters })} />
+            <FilterPanel
+              selected={context.filters}
+              harsh={memory.flagged_irritants}
+              onChange={(filters) => choose({ filters })}
+              onForget={(key) => remember((current) => unflagIrritant(current, key))}
+            />
 
             {error && (
               <div role="alert" className="rounded-3xl bg-[var(--terra-wash)] p-4 text-[14px] text-[var(--terra-ink)]">
@@ -2530,7 +2801,7 @@ export default function Page() {
             )}
 
             <div className="frost sticky bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-10 flex gap-2 rounded-full p-1.5 shadow-[0_14px_34px_-16px_rgba(28,25,23,0.35)]">
-              <button type="button" onClick={() => cameraRef.current?.click()} className="btn btn-ink flex-1 !px-3 !text-[14px]">
+              <button type="button" onClick={() => cameraRef.current?.click()} className="btn btn-navy flex-1 !px-3 !text-[14px]">
                 <Icon d={ICONS.camera} />
                 Take Selfie & Scan
               </button>
@@ -2543,7 +2814,7 @@ export default function Page() {
             </div>
 
             <p className="px-3 text-center text-[12px] leading-relaxed text-[var(--taupe)]">
-              {noWidow("When you analyze, your photo, selections and last scan’s scores are sent to Anthropic. This app doesn’t save the photo. Results and streaks stay on this device.")}
+              {noWidow("Your photo, selections, photo-check readings, last scan’s scores and ingredient reactions are sent for analysis by Anthropic. This app doesn’t save the photo. Results, streaks and skin memory stay on this device.")}
             </p>
             <Notes items={["Face a window and turn off beauty filters for a more consistent read."]} />
           </div>
@@ -2568,7 +2839,7 @@ export default function Page() {
               aria-current={view === id ? "page" : undefined}
               onClick={() => go(id)}
               className={`press flex min-h-[58px] flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${
-                view === id ? "text-[var(--sage)]" : "text-[var(--taupe)]"
+                view === id ? "text-[var(--navy)]" : "text-[var(--taupe)]"
               }`}
             >
               <Icon d={icon} />
