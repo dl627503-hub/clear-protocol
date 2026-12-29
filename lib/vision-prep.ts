@@ -12,6 +12,8 @@ export type PhotoTelemetry = {
   sharpnessScore: number;
   userHint: string;
   blurry: boolean;
+  /** One side of the face area is clearly darker, so shadow can pass for pigment. */
+  unevenLight: boolean;
   /** Mean luminance of the whole image, 0 to 255. */
   meanLuminance: number;
   /** Share of the whole image that is blown out, 0 to 100. */
@@ -45,6 +47,7 @@ const HINTS = {
   glare: "Tilt your face away from the window, lamp or screen that’s reflecting.",
   warm: "Warm lamp light can tint skin. Daylight reads truer.",
   cool: "Cool screen light can mute redness. Daylight reads truer.",
+  uneven: "Light is coming from one side. Facing it reads truer.",
   good: "Bright and sharp enough to read well.",
 } as const;
 
@@ -58,6 +61,13 @@ const region = (width: number, height: number, x0: number, x1: number, y0: numbe
   top: Math.floor(height * y0),
   bottom: Math.ceil(height * y1),
 });
+
+/* A broad chroma window that holds skin from fair to very deep. It is not face detection. */
+function isSkinLike(r: number, g: number, b: number): boolean {
+  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  return cr >= 135 && cr <= 180 && cb >= 80 && cb <= 127;
+}
 
 function percentile(histogram: Uint32Array, count: number, fraction: number): number {
   let value = 255;
@@ -123,6 +133,10 @@ export function analyzePixels(data: Uint8ClampedArray | Uint8Array, width: numbe
   let centreClipped = 0;
   let coreCount = 0;
   let coreGlare = 0;
+  let leftTotal = 0;
+  let leftCount = 0;
+  let rightTotal = 0;
+  let rightCount = 0;
 
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
@@ -143,6 +157,15 @@ export function analyzePixels(data: Uint8ClampedArray | Uint8Array, width: numbe
         centreTotal += value;
         centreCount++;
         if (value >= CLIPPED) centreClipped++;
+      }
+      if (x >= core.left && x < core.right && y >= core.top && y < core.bottom && isSkinLike(r, g, b)) {
+        if (x < width / 2) {
+          leftTotal += value;
+          leftCount++;
+        } else {
+          rightTotal += value;
+          rightCount++;
+        }
       }
       if (x >= core.left && x < core.right && y >= core.top && y < core.bottom) {
         coreCount++;
@@ -183,6 +206,14 @@ export function analyzePixels(data: Uint8ClampedArray | Uint8Array, width: numbe
         ? "cool"
         : "neutral";
   const blurry = detail < BLUR_BELOW;
+  /* Skin-coloured pixels only, so clothing and background don't decide it. Both sides need
+     enough of them, and both a ratio and a gap must agree. */
+  const left = leftTotal / Math.max(1, leftCount);
+  const right = rightTotal / Math.max(1, rightCount);
+  const unevenLight =
+    Math.min(leftCount, rightCount) >= coreCount * 0.06 &&
+    Math.max(left, right) / Math.max(1, Math.min(left, right)) > 1.32 &&
+    Math.abs(left - right) > 28;
 
   const userHint = blurry
     ? HINTS.blurry
@@ -190,9 +221,11 @@ export function analyzePixels(data: Uint8ClampedArray | Uint8Array, width: numbe
       ? HINTS[lightingQuality]
       : glareDetected
         ? HINTS.glare
-        : colorCast !== "neutral"
-          ? HINTS[colorCast]
-          : HINTS.good;
+        : unevenLight
+          ? HINTS.uneven
+          : colorCast !== "neutral"
+            ? HINTS[colorCast]
+            : HINTS.good;
 
   return {
     lightingQuality,
@@ -201,6 +234,7 @@ export function analyzePixels(data: Uint8ClampedArray | Uint8Array, width: numbe
     sharpnessScore: round(detail),
     userHint,
     blurry,
+    unevenLight,
     meanLuminance: round(total / Math.max(1, pixels)),
     highlightClipping: round((clipped / Math.max(1, pixels)) * 100, 1),
     redBlueRatio: round(redBlue, 2),
@@ -213,6 +247,7 @@ export function photoStatus(t: PhotoTelemetry): PhotoStatus {
   if (t.lightingQuality === "dim") return { label: "Dim Light — Results May Be Conservative", tone: "warn", pause: true };
   if (t.lightingQuality === "harsh") return { label: "Harsh Light — Soften It", tone: "warn", pause: true };
   if (t.glareDetected) return { label: "Glare Detected", tone: "warn", pause: true };
+  if (t.unevenLight) return { label: "One-Sided Light — Shadows Allowed For", tone: "note", pause: false };
   if (t.colorCast === "warm") return { label: "Warm Color Cast", tone: "note", pause: false };
   if (t.colorCast === "cool") return { label: "Cool Color Cast", tone: "note", pause: false };
   return { label: "Good Light & Focus", tone: "good", pause: false };
