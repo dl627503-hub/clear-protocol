@@ -39,6 +39,7 @@ type Dossier =
   | "tier"
   | "concerns"
   | "natural_features"
+  | "photo_note"
   | "clarifying_questions";
 type StoredResult = Pick<ScanResult, Core> &
   Partial<Pick<ScanResult, Dossier>> & {
@@ -73,7 +74,8 @@ const GOALS: readonly Goal[] = [
 ];
 const FEELS: readonly SkinFeel[] = ["Oily", "Dry", "Combo", "Sensitive"];
 const ROUTINES: readonly Routine[] = ["None", "Basic", "Heavy"];
-const BUDGETS: readonly Budget[] = ["Drugstore", "Clinical", "Luxury"];
+const BUDGETS: readonly Budget[] = ["Essential", "Clinical", "Prestige"];
+const LEGACY_BUDGETS: Record<string, Budget> = { Drugstore: "Essential", Luxury: "Prestige" };
 const FILTERS: readonly (readonly [Filter, string])[] = [
   ["Fragrance-Free", "No added fragrance or essential oils"],
   ["Niacinamide-Free", "No niacinamide"],
@@ -86,7 +88,7 @@ const DEFAULT_CONTEXT: Context = {
   goal: "Breakouts & Congestion",
   skinFeel: "Combo",
   routine: "Basic",
-  budget: "Drugstore",
+  budget: "Essential",
   filters: [],
 };
 const PREFS_KEY = "clearprotocol.prefs.v1";
@@ -152,9 +154,17 @@ function write(key: string, value: unknown): boolean {
   }
 }
 
+function toBudget(value: unknown): Budget {
+  const name = LEGACY_BUDGETS[String(value)] ?? value;
+  return BUDGETS.includes(name as Budget) ? (name as Budget) : DEFAULT_CONTEXT.budget;
+}
+
 function loadHistory(): Entry[] {
   const stored = read(HISTORY_KEY);
-  return Array.isArray(stored) ? stored.filter(isEntry) : [];
+  if (!Array.isArray(stored)) return [];
+  return stored
+    .filter(isEntry)
+    .map((e) => (e.budget ? { ...e, budget: toBudget(e.budget) } : e));
 }
 
 function loadPrefs(): Context {
@@ -166,7 +176,7 @@ function loadPrefs(): Context {
     goal: pick(GOALS, stored.goal, DEFAULT_CONTEXT.goal),
     skinFeel: pick(FEELS, stored.skinFeel, DEFAULT_CONTEXT.skinFeel),
     routine: pick(ROUTINES, stored.routine, DEFAULT_CONTEXT.routine),
-    budget: pick(BUDGETS, stored.budget, DEFAULT_CONTEXT.budget),
+    budget: toBudget(stored.budget),
     filters: FILTERS.map(([id]) => id).filter((id) => filters.includes(id)),
   };
 }
@@ -1171,6 +1181,13 @@ function ResultView({
       ) : photo && result.clarifying_questions?.length ? (
         <RefineCard questions={result.clarifying_questions} onSubmit={onRefine} />
       ) : null}
+
+      {result.photo_note && (
+        <p className="card p-4 text-[13px] leading-relaxed text-[var(--muted)]">
+          <span className="font-semibold text-[var(--ink)]">About this photo: </span>
+          {noWidow(result.photo_note)}
+        </p>
+      )}
 
       {!!result.natural_features?.length && (
         <p className="card p-4 text-[13px] leading-relaxed text-[var(--muted)]">
