@@ -4,103 +4,226 @@
 
 :root {
   color-scheme: light;
-  --canvas: #faf9f6;
-  --card: #ffffff;
-  --line: #eceae4;
-  --ink: #111111;
-  --muted: #6b6963;
-  --accent: #2d5a43;
-  --accent-wash: #eef2ee;
+
+  --canvas: oklch(0.982 0.006 85);
+  --surface: oklch(0.998 0.002 85);
+  --well: oklch(0.958 0.008 85);
+  --line: oklch(0.89 0.01 85);
+
+  --ink: oklch(0.17 0.012 55);
+  --taupe: oklch(0.46 0.015 65);
+
+  --sage: oklch(0.39 0.075 155);
+  --sage-wash: oklch(0.95 0.022 155);
+  --terra: oklch(0.57 0.14 38);
+  --terra-ink: oklch(0.5 0.13 38);
+  --terra-wash: oklch(0.955 0.024 50);
+
+  --shadow: 0 1px 2px rgba(28, 25, 23, 0.04), 0 8px 24px -4px rgba(28, 25, 23, 0.06);
+  --shadow-lift: 0 2px 4px rgba(28, 25, 23, 0.06), 0 16px 40px -8px rgba(28, 25, 23, 0.16);
+
+  --spring: cubic-bezier(0.22, 1.35, 0.36, 1);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-html,
-body {
-  background: var(--canvas);
-  color: var(--ink);
-  overflow-x: clip;
-}
+@layer base {
+  html {
+    background: var(--canvas);
+    overflow-x: clip;
+  }
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -webkit-tap-highlight-color: transparent;
-  -webkit-text-size-adjust: 100%;
-}
+  body {
+    margin: 0;
+    color: var(--ink);
+    background: radial-gradient(120% 460px at 50% -90px, oklch(0.995 0.028 78), transparent 70%) no-repeat,
+      var(--canvas);
+    overflow-x: clip;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+  }
 
-h1,
-h2,
-h3 {
-  text-wrap: balance;
-}
+  h1,
+  h2,
+  h3,
+  h4,
+  legend {
+    text-wrap: balance;
+  }
 
-p,
-li,
-dd {
-  text-wrap: pretty;
-  max-width: 60ch;
-}
+  p,
+  li,
+  dd {
+    text-wrap: pretty;
+  }
 
-button,
-summary {
-  touch-action: manipulation;
-  -webkit-user-select: none;
-  user-select: none;
-}
+  button,
+  summary,
+  label {
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+  }
 
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.serif {
-  font-family: ui-serif, "New York", Georgia, serif;
-  letter-spacing: -0.02em;
-  line-height: 1.12;
-}
-
-.card {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 1.25rem;
-}
-
-.press {
-  transition: transform 0.2s var(--ease);
-}
-
-.press:active {
-  transform: scale(0.98);
-}
-
-.enter {
-  transition: opacity 0.4s var(--ease), transform 0.4s var(--ease);
-}
-
-@starting-style {
-  .enter {
-    opacity: 0;
-    transform: translateY(8px);
+  :focus-visible {
+    outline: 2px solid var(--sage);
+    outline-offset: 2px;
   }
 }
 
-.no-scrollbar {
-  scrollbar-width: none;
+@layer components {
+  .display {
+    font-family: ui-serif, "New York", "Iowan Old Style", Georgia, serif;
+    font-weight: 400;
+    letter-spacing: -0.03em;
+    line-height: 1.08;
+    font-variant-numeric: lining-nums tabular-nums;
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 1.5rem;
+    box-shadow: var(--shadow);
+  }
+
+  .well {
+    background: var(--well);
+    border-radius: 1rem;
+  }
+
+  .frost {
+    background: oklch(0.998 0.002 85 / 0.91);
+    -webkit-backdrop-filter: blur(22px) saturate(1.5);
+    backdrop-filter: blur(22px) saturate(1.5);
+  }
+
+  .btn {
+    display: flex;
+    min-height: 56px;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    border-radius: 999px;
+    padding: 0 1.25rem;
+    font-size: 15px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: transform 0.45s var(--spring), opacity 0.2s var(--ease);
+  }
+
+  .btn:active {
+    transform: scale(0.965);
+    transition-duration: 0.12s;
+  }
+
+  .btn:disabled {
+    opacity: 0.4;
+  }
+
+  .btn-ink {
+    background: var(--ink);
+    color: var(--surface);
+    box-shadow: var(--shadow-lift);
+  }
+
+  .btn-soft {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    color: var(--ink);
+    box-shadow: var(--shadow);
+  }
+
+  .press {
+    transition: transform 0.45s var(--spring);
+  }
+
+  .press:active {
+    transform: scale(0.965);
+    transition-duration: 0.12s;
+  }
+
+  .thumb {
+    transition: transform 0.5s var(--spring);
+  }
+
+  .rise {
+    animation: rise 0.7s var(--spring) backwards;
+    animation-delay: calc(var(--i, 0) * 70ms);
+  }
+
+  .enter {
+    animation: rise 0.45s var(--spring) backwards;
+  }
+
+  .pop {
+    animation: pop 0.5s var(--spring) backwards;
+  }
+
+  .breathe {
+    animation: breathe 1.8s ease-in-out infinite;
+  }
+
+  .draw {
+    stroke-dasharray: 24;
+    stroke-dashoffset: 24;
+    transition: stroke-dashoffset 0.35s var(--ease) 0.05s;
+  }
+
+  [aria-checked="true"] .draw {
+    stroke-dashoffset: 0;
+  }
+
+  .fill {
+    transform-origin: left center;
+    transition: transform 0.6s var(--spring);
+  }
+
+  .grow {
+    transform-origin: left center;
+    animation: grow 0.9s var(--ease) backwards;
+    animation-delay: calc(0.2s + var(--i, 0) * 80ms);
+  }
+
+  .zone {
+    cursor: pointer;
+    transition: fill-opacity 0.35s var(--ease), stroke-opacity 0.35s var(--ease);
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
 }
 
-.no-scrollbar::-webkit-scrollbar {
-  display: none;
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
 }
 
-.draw {
-  stroke-dasharray: 24;
-  stroke-dashoffset: 24;
-  transition: stroke-dashoffset 0.25s var(--ease);
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
 }
 
-[aria-checked="true"] .draw {
-  stroke-dashoffset: 0;
+@keyframes grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes breathe {
+  50% {
+    opacity: 0.45;
+  }
 }
 
 ::view-transition {
@@ -108,14 +231,31 @@ summary {
 }
 
 ::view-transition-group(*) {
-  animation-duration: 0.45s;
-  animation-timing-function: var(--ease);
+  animation-duration: 0.55s;
+  animation-timing-function: var(--spring);
+}
+
+::view-transition-old(selfie),
+::view-transition-new(selfie) {
+  height: 100%;
+  width: 100%;
+  object-fit: cover;
 }
 
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
   }
 }
