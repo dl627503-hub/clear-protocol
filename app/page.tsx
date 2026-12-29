@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
+import { ChangeEvent, CSSProperties, ReactNode, useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type {
   Answer,
@@ -188,29 +188,12 @@ const ZONES: readonly (readonly [ZoneKey, string, RegExp])[] = [
   ["under_eye", "Under-Eye", /eye/i],
 ];
 
-const ZONE_PATHS: Record<ZoneKey, string[]> = {
-  forehead_tzone: [
-    "M53 53 C71 35 129 35 147 53 C155 62 158 73 157 84 C141 77 124 79 111 88 L107 103 L112 141 C106 151 94 151 88 141 L93 103 L89 88 C76 79 59 77 43 84 C42 73 45 62 53 53 Z",
-  ],
-  under_eye: [
-    "M61 116 C70 111 81 112 89 118 C86 127 80 131 73 131 C66 130 62 124 61 116 Z",
-    "M139 116 C130 111 119 112 111 118 C114 127 120 131 127 131 C134 130 138 124 139 116 Z",
-  ],
-  cheeks_midface: [
-    "M43 127 C52 136 64 139 76 137 C85 138 89 143 88 151 C86 163 77 171 66 171 C54 170 46 160 43 144 Z",
-    "M157 127 C148 136 136 139 124 137 C115 138 111 143 112 151 C114 163 123 171 134 171 C146 170 154 160 157 144 Z",
-  ],
-  jawline_chin: [
-    "M50 175 C60 177 70 183 78 191 C86 197 93 199 100 199 C107 199 114 197 122 191 C130 183 140 177 150 175 C140 201 121 221 100 223 C79 221 60 201 50 175 Z",
-  ],
-};
-
 const STATUS_STYLE: Record<ZoneLook, { color: string; ink: string; word: string }> = {
-  focus: { color: "var(--terra)", ink: "var(--terra-ink)", word: "Focus area" },
-  watch: { color: "var(--amber)", ink: "var(--amber-ink)", word: "Worth watching" },
-  clear: { color: "var(--emerald)", ink: "var(--emerald)", word: "Looks clear" },
-  hidden: { color: "var(--taupe)", ink: "var(--taupe)", word: "Not scored" },
-  neutral: { color: "var(--taupe)", ink: "var(--taupe)", word: "Observed" },
+  focus: { color: "#b0652c", ink: "var(--terra-ink)", word: "Focus" },
+  watch: { color: "#d4a366", ink: "var(--amber-ink)", word: "Balanced" },
+  clear: { color: "#7e9c83", ink: "var(--emerald)", word: "Optimal" },
+  hidden: { color: "#a8a196", ink: "var(--taupe)", word: "Not in frame" },
+  neutral: { color: "#a8a196", ink: "var(--taupe)", word: "Observed" },
 };
 
 /* Three tones everywhere: emerald is healthy, amber wants watching, terracotta needs work. */
@@ -373,14 +356,6 @@ const longDate = (iso: string) =>
   new Date(iso).toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
 
 const signed = (n: number) => (n > 0 ? `+${n}` : n < 0 ? `\u2212${-n}` : "0");
-
-const keepWords = (label: string) =>
-  label.split(" ").map((word, i) => (
-    <span key={i}>
-      {i > 0 && " "}
-      <span className={word.includes("-") ? "whitespace-nowrap" : undefined}>{word}</span>
-    </span>
-  ));
 
 const stamp = (iso: string, others: string[]) => {
   const day = new Date(iso).toDateString();
@@ -1022,12 +997,11 @@ const ZONE_READS: Record<ZoneKey, string> = {
 /* Before the first scan the hero is a working preview: tap a zone to see what gets read. */
 function ZonePreview() {
   const [zone, setZone] = useState<ZoneKey>("cheeks_midface");
-  const name = ZONES.find(([key]) => key === zone)![1];
-  const looks = Object.fromEntries(ZONES.map(([key]) => [key, "neutral"])) as Record<ZoneKey, ZoneLook>;
+  const name = zoneName(zone);
   return (
     <>
-      <div className="mt-3 flex items-center gap-3">
-        <FaceMap looks={looks} selected={zone} onSelect={setZone} night />
+      <div className="mt-3 flex items-center gap-4">
+        <ContourMap selected={zone} onSelect={setZone} night />
         <div key={zone} className="enter min-h-[96px] flex-1" aria-live="polite">
           <p className="text-[15px] font-semibold text-[var(--amber-light)]">{name}</p>
           <p className="mt-1 text-[13px] leading-relaxed text-[var(--on-night-soft)]">{noWidow(ZONE_READS[zone])}</p>
@@ -1819,68 +1793,852 @@ function ReadNotes({ result }: { result: StoredResult }) {
   );
 }
 
-const FACE_OUTLINE =
-  "M100 18 C148 18 166 56 165 100 C165 128 163 147 156 167 C147 193 124 227 100 228 C76 227 53 193 44 167 C37 147 35 128 35 100 C34 56 52 18 100 18 Z";
+/* ------------------------------------------------------------- face finder */
 
-function FaceLines({ stroke }: { stroke: string }) {
-  return (
-    <g fill="none" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.1" style={{ stroke, pointerEvents: "none" }}>
-      <path d={FACE_OUTLINE} opacity="0.55" />
-      <path d="M36 108 C27 104 25 122 31 134 C34 141 38 142 41 140 M164 108 C173 104 175 122 169 134 C166 141 162 142 159 140" opacity="0.4" />
-      <path d="M59 97 C67 90 79 89 89 95 M111 95 C121 89 133 90 141 97" opacity="0.6" />
-      <path d="M62 108 C69 101 80 101 87 108 C80 113 69 113 62 108 Z M113 108 C120 101 131 101 138 108 C131 113 120 113 113 108 Z" opacity="0.6" />
-      <circle cx="74.5" cy="107" r="2.6" opacity="0.5" />
-      <circle cx="125.5" cy="107" r="2.6" opacity="0.5" />
-      <path d="M97 104 C96 120 92 134 89 143 C93 148 96 147 100 150 C104 147 107 148 111 143" opacity="0.45" />
-      <path d="M80 179 C87 176 93 172 100 176 C107 172 113 176 120 179 C113 186 107 189 100 189 C93 189 87 186 80 179 Z M80 179 C91 181 109 181 120 179" opacity="0.55" />
-    </g>
+/* Finds the eyes so each marker sits on the right place. It reads a small copy of the photo on this device,
+   and nothing it works out is sent or stored. cx and gap are fractions of the photo's width, eyes of its
+   height, and tilt is the angle of the line through the eyes. */
+type FaceFit = { aspect: number; cx: number; eyes: number; gap: number; tilt: number };
+
+type SkinMap = {
+  width: number;
+  height: number;
+  luma: Float32Array;
+  red: Float32Array;
+  blue: Float32Array;
+  flesh: Uint8Array;
+};
+
+type Patch = { rank: number; top: number; wide: number; tall: number; center: number; pixels: number[] };
+
+/* Returns the mean of any rectangle of a pixel map in constant time, clamped to the picture. */
+function areaMean(values: ArrayLike<number>, width: number, height: number) {
+  const stride = width + 1;
+  const sum = new Float64Array(stride * (height + 1));
+  for (let y = 0; y < height; y++) {
+    let row = 0;
+    for (let x = 0; x < width; x++) {
+      row += values[y * width + x];
+      sum[(y + 1) * stride + x + 1] = sum[y * stride + x + 1] + row;
+    }
+  }
+  return (x0: number, y0: number, x1: number, y1: number) => {
+    const a = Math.max(0, Math.min(width - 1, Math.round(x0)));
+    const b = Math.max(0, Math.min(height - 1, Math.round(y0)));
+    const c = Math.max(a + 1, Math.min(width, Math.round(x1)));
+    const d = Math.max(b + 1, Math.min(height, Math.round(y1)));
+    return (sum[d * stride + c] - sum[b * stride + c] - sum[d * stride + a] + sum[b * stride + a]) / ((c - a) * (d - b));
+  };
+}
+
+function skinMap(rgba: Uint8ClampedArray, width: number, height: number): SkinMap {
+  const size = width * height;
+  const luma = new Float32Array(size);
+  const red = new Float32Array(size);
+  const blue = new Float32Array(size);
+  const flesh = new Uint8Array(size);
+  for (let i = 0; i < size; i++) {
+    const r = rgba[i * 4];
+    const g = rgba[i * 4 + 1];
+    const b = rgba[i * 4 + 2];
+    luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    blue[i] = cb;
+    red[i] = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    flesh[i] = red[i] >= 133 && red[i] <= 185 && cb >= 70 && cb <= 127 ? 1 : 0;
+  }
+  return { width, height, luma, red, blue, flesh };
+}
+
+/* Face-shaped areas of smooth, skin-colored pixels, best first. Hair is textured, so it drops out. */
+function facePatches({ width, height, luma, red, blue, flesh }: SkinMap): Patch[] {
+  const size = width * height;
+  const light = areaMean(luma, width, height);
+  const at = (x: number, y: number) =>
+    luma[Math.max(0, Math.min(height - 1, y)) * width + Math.max(0, Math.min(width - 1, x))];
+  const skin = new Uint8Array(size);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      if (!flesh[i]) continue;
+      const gx =
+        at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x - 1, y) - at(x - 1, y + 1);
+      const gy =
+        at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x, y - 1) - at(x + 1, y - 1);
+      skin[i] = Math.hypot(gx, gy) / 8 < 0.1 * (light(x - 4, y - 4, x + 5, y + 5) + 30) ? 1 : 0;
+    }
+  }
+
+  const patches: Patch[] = [];
+  const seen = new Uint8Array(size);
+  const outside = new Uint8Array(size);
+  for (let start = 0; start < size; start++) {
+    if (seen[start] || !skin[start]) continue;
+    seen[start] = 1;
+    const pixels = [start];
+    let cr = red[start];
+    let cb = blue[start];
+    let lit = luma[start];
+    let x0 = width;
+    let x1 = 0;
+    let y0 = height;
+    let y1 = 0;
+    for (let n = 0; n < pixels.length; n++) {
+      const i = pixels[n];
+      const x = i % width;
+      const y = (i - x) / width;
+      x0 = Math.min(x0, x);
+      x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y);
+      y1 = Math.max(y1, y);
+      for (const next of [x > 0 ? i - 1 : -1, x < width - 1 ? i + 1 : -1, i - width, i + width]) {
+        if (next < 0 || next >= size || seen[next] || !skin[next]) continue;
+        if (Math.abs(red[next] - cr) >= 9 || Math.abs(blue[next] - cb) >= 9) continue;
+        if (luma[next] <= lit * 0.7 || luma[next] >= lit * 1.4) continue;
+        seen[next] = 1;
+        pixels.push(next);
+        const count = Math.min(pixels.length, 60);
+        cr += (red[next] - cr) / count;
+        cb += (blue[next] - cb) / count;
+        lit += (luma[next] - lit) / count;
+      }
+    }
+    if (pixels.length < size * 0.012) continue;
+
+    // Fill the holes left by eyes, brows and lips by flooding in from the edges of the patch's rectangle.
+    const member = new Set(pixels);
+    const rim: number[] = [];
+    const reach = (x: number, y: number) => {
+      if (x < x0 || x > x1 || y < y0 || y > y1) return;
+      const i = y * width + x;
+      if (!outside[i] && !member.has(i)) {
+        outside[i] = 1;
+        rim.push(i);
+      }
+    };
+    for (let x = x0; x <= x1; x++) {
+      reach(x, y0);
+      reach(x, y1);
+    }
+    for (let y = y0; y <= y1; y++) {
+      reach(x0, y);
+      reach(x1, y);
+    }
+    for (let n = 0; n < rim.length; n++) {
+      const x = rim[n] % width;
+      const y = (rim[n] - x) / width;
+      reach(x - 1, y);
+      reach(x + 1, y);
+      reach(x, y - 1);
+      reach(x, y + 1);
+    }
+    const lefts: number[] = [];
+    const rights: number[] = [];
+    const spans: number[] = [];
+    for (let y = y0; y <= y1; y++) {
+      let left = -1;
+      let right = -1;
+      for (let x = x0; x <= x1; x++) {
+        if (outside[y * width + x]) continue;
+        if (left < 0) left = x;
+        right = x;
+      }
+      lefts.push(left);
+      rights.push(right);
+      spans.push(left < 0 ? 0 : right - left + 1);
+    }
+    for (const i of rim) outside[i] = 0;
+
+    // Measure about one face width down from the top, which stops short of the shoulders.
+    const most = Math.max(...spans);
+    const first = spans.findIndex((s) => s >= most * 0.3);
+    let widest = 0;
+    for (let n = first; n < spans.length && n <= first + Math.max(widest, width * 0.2); n++) {
+      widest = Math.max(widest, spans[n]);
+    }
+    const near = spans
+      .slice(first, first + widest + 1)
+      .filter((s) => s > 0)
+      .sort((a, b) => a - b);
+    const wide = near[Math.floor(near.length * 0.8)];
+    const tall = Math.min(spans.length - first, wide * 1.3);
+    const top = y0 + first;
+    const middles: number[] = [];
+    let covered = 0;
+    for (let n = 0; n < tall; n++) {
+      const row = first + n;
+      covered += spans[row];
+      if (n > tall * 0.2 && n < tall * 0.7) middles.push((lefts[row] + rights[row]) / 2);
+    }
+    middles.sort((a, b) => a - b);
+    const center = middles[middles.length >> 1];
+    const filled = covered / (wide * tall);
+    if (center === undefined || wide < width * 0.13 || wide > width * 0.98 || tall < wide * 0.55 || filled > 0.97) {
+      continue;
+    }
+    let holes = 0;
+    for (let y = Math.round(top + tall * 0.15); y < top + tall * 0.6; y++) {
+      for (let x = Math.round(center - wide * 0.4); x <= center + wide * 0.4; x++) {
+        if (x >= 0 && x < width && y < height && !member.has(y * width + x)) holes++;
+      }
+    }
+    const holey = holes / (wide * tall * 0.36);
+    const rank =
+      wide *
+      tall *
+      (1 - Math.abs(center / width - 0.5)) *
+      (holey > 0.04 && holey < 0.6 ? 1.8 : 1) *
+      (filled > 0.6 && filled < 0.93 ? 1.2 : 0.7) *
+      (top + tall / 2 < height * 0.7 ? 1 : 0.5);
+    patches.push({ rank, top, wide, tall, center, pixels });
+  }
+  return patches.sort((a, b) => b.rank - a.rank).slice(0, 4);
+}
+
+/* The best pair of small dark spots with brows above them and bare skin, a mouth and a chin below. */
+function findEyes({ width, height, luma, red, blue, flesh }: SkinMap, patches: Patch[]) {
+  const size = width * height;
+  const light = areaMean(luma, width, height);
+  const rose = areaMean(red, width, height);
+  const spot = (x: number, y: number, gap: number) => {
+    const box = (dx: number, dy: number, w: number, h: number) =>
+      light(x + (dx - w / 2) * gap, y + (dy - h / 2) * gap, x + (dx + w / 2) * gap, y + (dy + h / 2) * gap);
+    const around = Math.min(box(-0.34, 0, 0.18, 0.18), box(0.34, 0, 0.18, 0.18), box(0, 0.34, 0.34, 0.16));
+    return (around - box(0, 0, 0.2, 0.16)) / (box(0, 0.7, 0.4, 0.3) + 16);
+  };
+
+  let best: { score: number; x: number; y: number; gap: number } | null = null;
+  for (const { rank, top, wide, tall, center, pixels } of patches) {
+    // Skin that matches this patch, used to check there is bare face where bare face belongs.
+    const median = (values: Float32Array) => pixels.map((i) => values[i]).sort((a, b) => a - b)[pixels.length >> 1];
+    const lit = median(luma);
+    const cr = median(red);
+    const cb = median(blue);
+    const own = new Uint8Array(size);
+    for (let i = 0; i < size; i++) {
+      own[i] =
+        flesh[i] && luma[i] > lit * 0.7 && Math.abs(red[i] - cr) < 11 && Math.abs(blue[i] - cb) < 11 ? 1 : 0;
+    }
+    const bare = areaMean(own, width, height);
+
+    for (let gap = wide * 0.3; gap <= wide * 0.56; gap *= 1.07) {
+      for (let y = Math.round(top - wide * 0.3); y <= top + tall * 0.55; y++) {
+        if (y < 2 || y > height - 3) continue;
+        for (let x = Math.round(center - wide * 0.16); x <= center + wide * 0.16; x++) {
+          const one = spot(x - gap / 2, y, gap);
+          if (one < 0.04) continue;
+          const two = spot(x + gap / 2, y, gap);
+          if (two < 0.04) continue;
+
+          // A rectangle given in eye gaps from the point midway between the two spots.
+          const area = (read: typeof light, left: number, up: number, right: number, down: number) =>
+            read(x + left * gap, y + up * gap, x + right * gap, y + down * gap);
+          const under = (side: number) => area(bare, side - 0.2, 0.5, side + 0.2, 0.8);
+          if (under(-0.55) < 0.5 || under(0.55) < 0.5 || under(0) < 0.4) continue;
+
+          const tone = area(light, -0.2, 0.55, 0.2, 0.85) + 16;
+          // Brows sit just above eyes, and nothing like them sits above the corners of a mouth.
+          const brows =
+            (area(light, -0.7, 0.38, -0.3, 0.52) +
+              area(light, 0.3, 0.38, 0.7, 0.52) -
+              area(light, -0.725, -0.37, -0.275, -0.23) -
+              area(light, 0.275, -0.37, 0.725, -0.23)) /
+            2 /
+            tone;
+          // Mouth corners can pass for eyes, but they are redder than the skin beneath them.
+          const lips =
+            (area(rose, -0.65, -0.1, -0.35, 0.1) +
+              area(rose, 0.35, -0.1, 0.65, 0.1) -
+              area(rose, -0.7, 0.5, -0.3, 0.8) -
+              area(rose, 0.3, 0.5, 0.7, 0.8)) /
+            2;
+          // A mouth belongs about 1.1 eye gaps down, with chin still there at 1.55.
+          const red11 =
+            area(rose, -0.3, 1, 0.3, 1.22) -
+            (area(rose, -0.8, 0.6, -0.4, 0.85) + area(rose, 0.4, 0.6, 0.8, 0.85)) / 2;
+          const dark11 = (area(light, -0.6, 0.595, 0.6, 0.845) - area(light, -0.3, 1.02, 0.3, 1.22)) / tone;
+          const mouth = area(bare, -0.3, 1, 0.3, 1.22) > 0.3 ? Math.max(0, Math.min(0.5, red11 / 14 + dark11)) : 0;
+          const chin = area(bare, -0.25, 1.45, 0.25, 1.65);
+
+          const score =
+            0.3 * mouth +
+            0.25 * chin +
+            Math.min(one, two, 0.4) +
+            (Math.min(one, 0.4) + Math.min(two, 0.4)) / 4 -
+            0.03 * Math.max(0, lips) +
+            0.35 * Math.max(0, Math.min(0.35, brows)) -
+            0.4 * Math.abs((x - center) / wide) -
+            0.3 * Math.abs(gap / wide - 0.44) +
+            0.12 * (rank / patches[0].rank);
+          if (score > 0.2 && (!best || score > best.score)) best = { score, x, y, gap };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+/* Null when the eyes can't be placed with confidence. In testing, matches scoring under 0.6 were wrong
+   more often than right. */
+function readFace(rgba: Uint8ClampedArray, width: number, height: number): FaceFit | null {
+  const map = skinMap(rgba, width, height);
+  const found = findEyes(map, facePatches(map));
+  if (!found || found.score < 0.6) return null;
+  return { aspect: width / height, cx: found.x / width, eyes: found.y / height, gap: found.gap / width, tilt: 0 };
+}
+
+/* The layout used when the eyes aren't found: a face in the middle of the frame. */
+const centeredFit = (aspect: number): FaceFit => ({
+  aspect,
+  cx: 0.5,
+  eyes: 0.44,
+  gap: Math.min(0.25, 0.1875 / aspect),
+  tilt: 0,
+});
+
+/* Loads the photo and shrinks it in halving steps, so fine detail averages out cleanly, before reading it. */
+async function findFace(src: string): Promise<{ fit: FaceFit; found: boolean }> {
+  const image = new Image();
+  image.src = src;
+  try {
+    await image.decode();
+  } catch {
+    return { fit: centeredFit(0.75), found: false };
+  }
+  const aspect = image.naturalWidth / image.naturalHeight;
+  const scale = Math.min(1, 120 / Math.min(image.naturalWidth, image.naturalHeight));
+  const width = Math.max(1, Math.round(image.naturalWidth * scale));
+  const height = Math.max(1, Math.round(image.naturalHeight * scale));
+  let source: CanvasImageSource = image;
+  let w = image.naturalWidth;
+  let h = image.naturalHeight;
+  let context: CanvasRenderingContext2D | null = null;
+  do {
+    w = Math.max(width, Math.round(w / 2));
+    h = Math.max(height, Math.round(h / 2));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return { fit: centeredFit(aspect), found: false };
+    context.imageSmoothingQuality = "high";
+    context.drawImage(source, 0, 0, w, h);
+    source = canvas;
+  } while (w > width || h > height);
+  const pixels = context.getImageData(0, 0, width, height).data;
+  // Let the screen finish its entrance first, so reading the photo never makes it stutter.
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const fit = readFace(pixels, width, height);
+  return fit ? { fit: { ...fit, aspect }, found: true } : { fit: centeredFit(aspect), found: false };
+}
+
+/* --------------------------------------------------------------- zone map */
+
+const zoneName = (key: ZoneKey) => ZONES.find(([id]) => id === key)![1];
+
+type Anchor = { x: number; y: number; from: "above" | "below" | "left" | "right" };
+
+/* Marker and spotlight positions inside the 3:4 frame, following the same crop the photo gets. Offsets are
+   in eye gaps from the point midway between the eyes, with right and down positive. */
+function placeZones({ aspect, cx, eyes, gap, tilt }: FaceFit) {
+  const unit = (n: number) => Math.min(1, Math.max(0, n));
+  const between = (n: number, low: number, high: number) => Math.min(high, Math.max(low, n));
+  const zoomX = Math.max(1, aspect / 0.75);
+  const zoomY = Math.max(1, 0.75 / aspect);
+  const panX = zoomX > 1 ? unit((cx * zoomX - 0.5) / (zoomX - 1)) : 0.5;
+  const panY = zoomY > 1 ? unit((eyes * zoomY - 0.42) / (zoomY - 1)) : 0.5;
+  const shiftX = (1 - zoomX) * panX;
+  const shiftY = (1 - zoomY) * panY;
+  const cos = Math.cos(tilt);
+  const sin = Math.sin(tilt);
+  const at = (dx: number, dy: number) => ({
+    x: ((cx + (dx * cos - dy * sin) * gap) * zoomX + shiftX) * 100,
+    y: ((eyes + (dx * sin + dy * cos) * gap * aspect) * zoomY + shiftY) * 100,
+  });
+  const spot = (dx: number, dy: number, rx: number, ry: number) => {
+    const { x, y } = at(dx, dy);
+    return {
+      cx: x * 3,
+      cy: y * 4,
+      rx: rx * gap * zoomX * 300,
+      ry: ry * gap * aspect * zoomY * 400,
+      turn: (tilt * 180) / Math.PI,
+    };
+  };
+
+  // Each side pill sits on the side of the frame that has room for it.
+  const underSide = at(-0.5, 0.27).x >= 33 ? -1 : 1;
+  const cheekSide = at(0.66, 0.74).x <= 70 ? 1 : -1;
+  const under = at(underSide * 0.5, 0.27);
+  // Two pills on one side need more space between them, so the cheek marker moves lower down the cheek.
+  const cheek = at(cheekSide * 0.66, underSide === cheekSide ? 0.98 : 0.74);
+  const brow = at(0, -0.64);
+  const chin = at(0, 1.56);
+  const anchor = (from: Anchor["from"], x: number, y: number): Anchor => ({ from, x, y });
+
+  return {
+    crop: `${panX * 100}% ${panY * 100}%`,
+    toPhoto: (u: number, v: number) => ({ x: (u - shiftX) / zoomX, y: (v - shiftY) / zoomY }),
+    zones: {
+      forehead_tzone: {
+        anchor: anchor("above", between(brow.x, 16, 84), between(brow.y, 14, 80)),
+        spots: [spot(0, -0.62, 0.88, 0.3)],
+      },
+      under_eye: {
+        anchor: anchor(underSide < 0 ? "left" : "right", between(under.x, 6, 94), between(under.y, 9, 90)),
+        spots: [spot(-0.5, 0.27, 0.34, 0.19), spot(0.5, 0.27, 0.34, 0.19)],
+      },
+      cheeks_midface: {
+        anchor: anchor(
+          cheekSide > 0 ? "right" : "left",
+          between(cheek.x, 6, 94),
+          between(underSide === cheekSide ? Math.max(cheek.y, under.y + 9) : cheek.y, 10, 92),
+        ),
+        spots: [spot(-0.74, 0.7, 0.32, 0.34), spot(0.74, 0.7, 0.32, 0.34)],
+      },
+      jawline_chin: {
+        anchor: anchor("below", between(chin.x, 16, 84), between(chin.y, 24, 87)),
+        spots: [spot(-0.7, 1.28, 0.3, 0.24), spot(0, 1.52, 0.46, 0.25), spot(0.7, 1.28, 0.3, 0.24)],
+      },
+    } satisfies Record<ZoneKey, { anchor: Anchor; spots: ReturnType<typeof spot>[] }>,
+  };
+}
+
+function Callout({
+  zone,
+  anchor: { x, y, from },
+  look,
+  on,
+  onSelect,
+}: {
+  zone: ZoneKey;
+  anchor: Anchor;
+  look: ZoneLook;
+  on: boolean;
+  onSelect: (key: ZoneKey) => void;
+}) {
+  const dot = (
+    <span
+      aria-hidden="true"
+      className="h-[7px] w-[7px] shrink-0 rounded-full shadow-[0_0_0_3px_rgba(12,16,24,0.22)] transition-colors duration-300"
+      style={{ background: on ? "var(--amber-light)" : "#ffffff" }}
+    />
+  );
+  const stem = (flow: string) => (
+    <span aria-hidden="true" className={`flex-1 bg-white/90 shadow-[0_0_3px_rgba(12,16,24,0.5)] ${flow}`} />
+  );
+  const pill = (
+    <button
+      type="button"
+      aria-pressed={on}
+      aria-label={`${zoneName(zone)} on your photo, ${STATUS_STYLE[look].word}`}
+      onClick={() => onSelect(zone)}
+      className="press pointer-events-auto flex h-11 shrink-0 items-center rounded-full"
+    >
+      <span
+        className={`flex h-[30px] items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-semibold shadow-[0_8px_18px_-8px_rgba(12,16,24,0.6),inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md backdrop-saturate-150 transition-colors duration-300 ${
+          on ? "border-white/25 bg-[rgba(20,25,35,0.86)] text-[#fffdf9]" : "border-white/70 bg-[rgba(255,253,249,0.74)] text-[var(--ink)]"
+        }`}
+      >
+        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: STATUS_STYLE[look].color }} />
+        {zoneName(zone)}
+      </span>
+    </button>
+  );
+
+  if (from === "above") {
+    const head = `max(6px, ${y}% - 60px)`;
+    return (
+      <div
+        className="absolute flex w-0 flex-col items-center"
+        style={{ left: `${x}%`, top: head, height: `calc(${y}% + 3.5px - ${head})` }}
+      >
+        {pill}
+        {stem("-mt-[7px] w-px")}
+        {dot}
+      </div>
+    );
+  }
+  if (from === "below") {
+    const foot = `min(100% - 6px, ${y}% + 60px)`;
+    return (
+      <div
+        className="absolute flex w-0 flex-col items-center"
+        style={{ left: `${x}%`, top: `calc(${y}% - 3.5px)`, height: `calc(${foot} - ${y}% + 3.5px)` }}
+      >
+        {dot}
+        {stem("-mb-[7px] w-px")}
+        {pill}
+      </div>
+    );
+  }
+  return from === "left" ? (
+    <div
+      className="absolute left-1.5 flex -translate-y-1/2 items-center"
+      style={{ top: `${y}%`, width: `max(104px, ${x}% - 2.5px)` }}
+    >
+      {pill}
+      {stem("h-px")}
+      {dot}
+    </div>
+  ) : (
+    <div
+      className="absolute right-1.5 flex -translate-y-1/2 items-center"
+      style={{ top: `${y}%`, left: `min(${x}% - 3.5px, 100% - 110px)` }}
+    >
+      {dot}
+      {stem("h-px")}
+      {pill}
+    </div>
   );
 }
 
-/* The four-zone diagram. `night` is the version on the dark home card. */
-function FaceMap({
+/* The selfie, with a marker on each zone and a warm spotlight on the chosen one. */
+function PhotoMap({
+  photo,
+  looks,
+  selected,
+  onSelect,
+}: {
+  photo: string;
+  looks: Record<ZoneKey, ZoneLook>;
+  selected: ZoneKey;
+  onSelect: (key: ZoneKey) => void;
+}) {
+  const id = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const [read, setRead] = useState<{ photo: string; fit: FaceFit; source: "found" | "centered" | "set" } | null>(null);
+  // While adjusting: the eyes tapped so far, as fractions of the frame.
+  const [taps, setTaps] = useState<{ u: number; v: number }[] | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    void findFace(photo).then(({ fit, found }) => {
+      if (live) setRead({ photo, fit, source: found ? "found" : "centered" });
+    });
+    return () => {
+      live = false;
+    };
+  }, [photo]);
+
+  const current = read?.photo === photo ? read : null;
+  const placed = current ? placeZones(current.fit) : null;
+  const layer = "pointer-events-none absolute inset-0 h-full w-full";
+
+  const tap = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (!current || !placed || !taps || event.detail === 0) return;
+    const box = event.currentTarget.getBoundingClientRect();
+    const next = { u: (event.clientX - box.left) / box.width, v: (event.clientY - box.top) / box.height };
+    if (!taps.length) {
+      setTaps([next]);
+      return;
+    }
+    const [left, right] = [taps[0], next].map(({ u, v }) => placed.toPhoto(u, v)).sort((a, b) => a.x - b.x);
+    const across = right.x - left.x;
+    const down = (right.y - left.y) / current.fit.aspect;
+    // Two taps on the same spot can't be two eyes, so keep waiting for the second one.
+    if (Math.hypot(across, down) < 0.07) return;
+    setRead({
+      photo,
+      source: "set",
+      fit: {
+        aspect: current.fit.aspect,
+        cx: (left.x + right.x) / 2,
+        eyes: (left.y + right.y) / 2,
+        gap: Math.hypot(across, down),
+        tilt: Math.max(-0.5, Math.min(0.5, Math.atan2(down, across))),
+      },
+    });
+    setTaps(null);
+  };
+
+  const hint = taps
+    ? taps.length
+      ? "Now tap your other eye."
+      : "Tap the center of one eye."
+    : current?.source === "centered"
+      ? "Couldn't find your eyes, so markers are centered."
+      : "Markers in the wrong place?";
+
+  return (
+    <>
+      <div className="relative isolate mt-4 aspect-[3/4] overflow-hidden rounded-[28px] bg-[var(--well)] shadow-[0_24px_48px_-30px_rgba(20,25,35,0.65)]">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={photo}
+          alt="Your selfie with a marker on each zone"
+          className="h-full w-full object-cover"
+          style={{ objectPosition: placed?.crop }}
+        />
+        {placed && !taps && (
+          <div className="absolute inset-0" style={{ animation: "fade 0.6s ease both" }}>
+            <svg viewBox="0 0 300 400" className={layer} aria-hidden="true">
+              <defs>
+                <radialGradient id={`${id}-open`}>
+                  <stop offset="0.45" stopColor="#000000" />
+                  <stop offset="1" stopColor="#000000" stopOpacity="0" />
+                </radialGradient>
+                {ZONES.map(([key]) => (
+                  <mask key={key} id={`${id}-${key}`} maskUnits="userSpaceOnUse" x="0" y="0" width="300" height="400">
+                    <rect width="300" height="400" fill="#ffffff" />
+                    {placed.zones[key].spots.map((s, i) => (
+                      <ellipse
+                        key={i}
+                        cx={s.cx}
+                        cy={s.cy}
+                        rx={s.rx * 1.45}
+                        ry={s.ry * 1.45}
+                        transform={`rotate(${s.turn} ${s.cx} ${s.cy})`}
+                        fill={`url(#${id}-open)`}
+                      />
+                    ))}
+                  </mask>
+                ))}
+              </defs>
+              {ZONES.map(([key]) => (
+                <rect
+                  key={key}
+                  width="300"
+                  height="400"
+                  fill="#11151e"
+                  mask={`url(#${id}-${key})`}
+                  className="transition-opacity duration-700"
+                  style={{ opacity: key === selected ? 0.4 : 0 }}
+                />
+              ))}
+            </svg>
+            <svg viewBox="0 0 300 400" className={layer} style={{ mixBlendMode: "soft-light" }} aria-hidden="true">
+              <defs>
+                <radialGradient id={`${id}-warm`}>
+                  <stop offset="0" stopColor="#ffc48a" stopOpacity="0.85" />
+                  <stop offset="0.55" stopColor="#ffc48a" stopOpacity="0.55" />
+                  <stop offset="1" stopColor="#ffc48a" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+              {ZONES.map(([key]) => (
+                <g key={key} className="transition-opacity duration-700" style={{ opacity: key === selected ? 1 : 0 }}>
+                  {placed.zones[key].spots.map((s, i) => (
+                    <ellipse
+                      key={i}
+                      cx={s.cx}
+                      cy={s.cy}
+                      rx={s.rx * 1.15}
+                      ry={s.ry * 1.15}
+                      transform={`rotate(${s.turn} ${s.cx} ${s.cy})`}
+                      fill={`url(#${id}-warm)`}
+                    />
+                  ))}
+                </g>
+              ))}
+            </svg>
+            <div className="pointer-events-none absolute inset-0">
+              {ZONES.map(([key]) => (
+                <Callout
+                  key={key}
+                  zone={key}
+                  anchor={placed.zones[key].anchor}
+                  look={looks[key]}
+                  on={key === selected}
+                  onSelect={onSelect}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+        {taps && (
+          <button
+            type="button"
+            onClick={tap}
+            aria-label={hint}
+            className="absolute inset-0 cursor-crosshair bg-[rgba(17,21,30,0.22)]"
+          >
+            {taps.map(({ u, v }) => (
+              <span
+                key={`${u}-${v}`}
+                aria-hidden="true"
+                className="absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-[var(--amber-light)] shadow-[0_0_0_4px_rgba(12,16,24,0.3)]"
+                style={{ left: `${u * 100}%`, top: `${v * 100}%` }}
+              />
+            ))}
+          </button>
+        )}
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 rounded-[28px] ring-1 ring-inset ring-black/10" />
+      </div>
+      <div className="mt-1 flex min-h-11 items-center justify-between gap-3">
+        <p className="text-[12.5px] leading-snug text-[var(--taupe)]" role="status">
+          {current ? hint : "Lining up the markers…"}
+        </p>
+        {current && (
+          <button
+            type="button"
+            onClick={() => setTaps(taps ? null : [])}
+            className="press h-11 shrink-0 px-1 text-[13px] font-semibold text-[var(--emerald)]"
+          >
+            {taps ? "Cancel" : "Adjust markers"}
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
+/* One unbroken contour and four soft heat zones. Deliberately not a face. */
+const CONTOUR = "M120 16 C180 16 212 66 212 136 C212 214 168 284 120 284 C72 284 28 214 28 136 C28 66 60 16 120 16 Z";
+
+const CONTOUR_ZONES: Record<ZoneKey, { level: number; spots: readonly (readonly [number, number, number, number])[] }> = {
+  forehead_tzone: { level: 68, spots: [[120, 68, 78, 36]] },
+  under_eye: { level: 128, spots: [[120, 128, 86, 21]] },
+  cheeks_midface: {
+    level: 178,
+    spots: [
+      [72, 178, 48, 38],
+      [168, 178, 48, 38],
+    ],
+  },
+  jawline_chin: { level: 238, spots: [[120, 238, 66, 36]] },
+};
+
+/* `night` is the version on the dark home card. */
+function ContourMap({
   looks,
   selected,
   onSelect,
   night = false,
 }: {
-  looks: Record<ZoneKey, ZoneLook>;
+  looks?: Record<ZoneKey, ZoneLook>;
   selected: ZoneKey;
   onSelect: (key: ZoneKey) => void;
   night?: boolean;
 }) {
+  const id = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   return (
-    <svg
-      viewBox="20 12 160 222"
-      className={night ? "block w-[118px] shrink-0" : "mx-auto mt-2 block w-full max-w-[200px]"}
-      aria-hidden="true"
-    >
-      <path d={FACE_OUTLINE} style={{ fill: night ? "rgba(255,255,255,0.05)" : "var(--surface)" }} />
-      {ZONES.map(([key]) => {
-        const look = looks[key];
-        const active = key === selected;
-        const color = night ? (active ? "var(--amber-light)" : "#ffffff") : STATUS_STYLE[look].color;
-        const opacity = night ? (active ? 0.7 : 0.1) : look === "hidden" ? (active ? 0.14 : 0.03) : active ? 0.46 : 0.14;
-        return ZONE_PATHS[key].map((d, i) => (
-          <path
-            key={`${key}-${i}`}
-            d={d}
+    <svg viewBox="0 0 240 300" className={night ? "block w-[104px] shrink-0" : "mx-auto block w-full max-w-[216px]"} aria-hidden="true">
+      <defs>
+        <clipPath id={`${id}-inside`}>
+          <path d={CONTOUR} />
+        </clipPath>
+        {ZONES.map(([key]) => {
+          const color = night ? (key === selected ? "var(--amber-light)" : "#ffffff") : STATUS_STYLE[looks?.[key] ?? "neutral"].color;
+          return (
+            <radialGradient key={key} id={`${id}-${key}`}>
+              <stop offset="0" style={{ stopColor: color }} stopOpacity="0.85" />
+              <stop offset="0.6" style={{ stopColor: color }} stopOpacity="0.42" />
+              <stop offset="1" style={{ stopColor: color }} stopOpacity="0" />
+            </radialGradient>
+          );
+        })}
+      </defs>
+      <path d={CONTOUR} style={{ fill: night ? "rgba(255,255,255,0.04)" : "var(--surface)" }} />
+      <g clipPath={`url(#${id}-inside)`}>
+        {ZONES.map(([key]) => (
+          <g
+            key={key}
             onClick={() => onSelect(key)}
-            className="zone"
-            strokeWidth="1.2"
-            strokeDasharray={look === "hidden" ? "3 3" : undefined}
-            fillOpacity={opacity}
-            strokeOpacity={active ? 1 : look === "hidden" ? 0.55 : 0.34}
-            style={{ fill: color, stroke: color }}
+            className="cursor-pointer transition-opacity duration-500"
+            style={{ opacity: key === selected ? 1 : night ? 0.2 : 0.42 }}
+          >
+            {CONTOUR_ZONES[key].spots.map(([cx, cy, rx, ry]) => (
+              <ellipse key={cx} cx={cx} cy={cy} rx={rx} ry={ry} fill={`url(#${id}-${key})`} />
+            ))}
+          </g>
+        ))}
+      </g>
+      <path d={CONTOUR} fill="none" strokeWidth={night ? 2 : 1.25} style={{ stroke: night ? "rgba(255,255,255,0.6)" : "var(--ink)" }} />
+      {!night &&
+        ZONES.map(([key]) => (
+          <line
+            key={key}
+            x1="1"
+            x2={key === selected ? 22 : 10}
+            y1={CONTOUR_ZONES[key].level}
+            y2={CONTOUR_ZONES[key].level}
+            strokeWidth={key === selected ? 2 : 1}
+            className="transition-all duration-300"
+            style={{ stroke: key === selected ? "var(--ink)" : "var(--taupe)" }}
           />
-        ));
-      })}
-      <FaceLines stroke={night ? "#ffffff" : "var(--ink)"} />
+        ))}
     </svg>
   );
 }
 
-function ZoneExplorer({ result }: { result: StoredResult }) {
+const SEVERITY = ["Optimal", "Balanced", "Focus"] as const;
+const SEVERITY_COLUMN: Partial<Record<ZoneLook, number>> = { clear: 0, watch: 1, focus: 2 };
+/* Top to bottom, matching the heat zones beside each row. */
+const INDEX_ORDER: readonly ZoneKey[] = ["forehead_tzone", "under_eye", "cheeks_midface", "jawline_chin"];
+
+function SeverityIndex({
+  looks,
+  selected,
+  onSelect,
+}: {
+  looks: Record<ZoneKey, ZoneLook>;
+  selected: ZoneKey;
+  onSelect: (key: ZoneKey) => void;
+}) {
+  return (
+    <div className="mt-5">
+      <h3 className="px-2.5 text-[13px] font-semibold">Zone severity index</h3>
+      <div className="mt-3 grid grid-cols-[76px_1fr] px-2.5">
+        <div className="col-start-2 grid grid-cols-3 text-center text-[11px] text-[var(--taupe)]" aria-hidden="true">
+          {SEVERITY.map((word) => (
+            <span key={word}>{word}</span>
+          ))}
+        </div>
+      </div>
+      <div className="mt-2 border-t border-[var(--line)] pt-1" role="group" aria-label="Zone severity index">
+        {INDEX_ORDER.map((key) => {
+          const look = looks[key];
+          const column = SEVERITY_COLUMN[look];
+          return (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={key === selected}
+              aria-label={`${zoneName(key)}, ${STATUS_STYLE[look].word}`}
+              onClick={() => onSelect(key)}
+              className={`press grid min-h-[48px] w-full grid-cols-[76px_1fr] items-center rounded-2xl px-2.5 text-left ${
+                key === selected ? "bg-[var(--well)]" : ""
+              }`}
+            >
+              <span className="text-[13px] font-semibold">{zoneName(key)}</span>
+              {column === undefined ? (
+                <span className="text-center text-[12px] text-[var(--taupe)]">{STATUS_STYLE[look].word}</span>
+              ) : (
+                <span className="relative grid grid-cols-3">
+                  <span className="absolute inset-x-[16.67%] top-1/2 h-px bg-[#d8d0c2]" />
+                  {SEVERITY.map((word, i) => (
+                    <span key={word} className="relative flex h-4 items-center justify-center">
+                      {i === column ? (
+                        <span
+                          className="h-3 w-3 rounded-full shadow-[0_0_0_3px_var(--surface),0_1px_4px_3px_rgba(20,25,35,0.12)]"
+                          style={{ background: STATUS_STYLE[look].color }}
+                        />
+                      ) : (
+                        <span className="h-[7px] w-px bg-[#bfb6a7]" />
+                      )}
+                    </span>
+                  ))}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* A scanned photo gets markers on the photo itself. Without one, the sample and saved results get the contour. */
+function ZoneExplorer({
+  result,
+  photo,
+  title = "Zone by zone",
+  note,
+}: {
+  result: StoredResult;
+  photo: string | null;
+  title?: string;
+  note?: string;
+}) {
   const looks = Object.fromEntries(ZONES.map(([key]) => [key, zoneLook(result, key)])) as Record<ZoneKey, ZoneLook>;
   const first =
     ZONES.find(([key]) => looks[key] === "focus")?.[0] ??
@@ -1889,32 +2647,42 @@ function ZoneExplorer({ result }: { result: StoredResult }) {
   const [selected, setSelected] = useState<ZoneKey>(first);
   const zone = result.zone_analysis![selected];
   const look = looks[selected];
-  const name = ZONES.find(([key]) => key === selected)![1];
 
   return (
     <section className="card p-5" aria-label="Facial zone map">
-      <h2 className={heading}>Zone by zone</h2>
-      <p className={`mt-1 ${soft}`}>Tap the face or a zone name.</p>
-      <FaceMap looks={looks} selected={selected} onSelect={setSelected} />
-      <div className="mt-3 grid grid-cols-2 gap-2">
-        {ZONES.map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            aria-pressed={key === selected}
-            onClick={() => setSelected(key)}
-            className={`press flex min-h-[48px] items-center gap-2 rounded-2xl border px-3 text-left text-[12.5px] font-semibold leading-tight ${
-              key === selected ? "border-[var(--night)] bg-[var(--well)]" : "border-[var(--line)]"
-            }`}
-          >
-            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: STATUS_STYLE[looks[key]].color }} />
-            <span>{keepWords(label)}</span>
-          </button>
-        ))}
-      </div>
+      <h2 className={heading}>{title}</h2>
+      <p className={`mt-1 ${soft}`}>{noWidow(note ?? (photo ? "Tap a marker or a zone name." : "Tap a zone to read it."))}</p>
+      {photo ? (
+        <>
+          <PhotoMap photo={photo} looks={looks} selected={selected} onSelect={setSelected} />
+          <div className="mt-3 grid grid-cols-4 gap-0.5 rounded-[20px] bg-[var(--well)] p-1" role="group" aria-label="Zones">
+            {ZONES.map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={key === selected}
+                onClick={() => setSelected(key)}
+                className={`press flex min-h-[48px] flex-col items-center justify-center gap-1 rounded-2xl text-[11.5px] font-semibold ${
+                  key === selected ? "bg-[var(--surface)] shadow-[0_3px_10px_-4px_rgba(20,25,35,0.3)]" : "text-[var(--taupe)]"
+                }`}
+              >
+                <span className="whitespace-nowrap">{label}</span>
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full" style={{ background: STATUS_STYLE[looks[key]].color }} />
+              </button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="mt-4 rounded-[28px] border border-[var(--line)] bg-[radial-gradient(120%_90%_at_50%_0%,#fffdf9,#f2ede4)] px-4 py-5">
+            <ContourMap looks={looks} selected={selected} onSelect={setSelected} />
+          </div>
+          <SeverityIndex looks={looks} selected={selected} onSelect={setSelected} />
+        </>
+      )}
       <div key={selected} className="well enter mt-3 p-4" aria-live="polite">
         <div className="flex items-baseline justify-between gap-2">
-          <h3 className="text-[15px] font-semibold">{name}</h3>
+          <h3 className="text-[15px] font-semibold">{zoneName(selected)}</h3>
           <span className="shrink-0 text-[12px] font-semibold" style={{ color: STATUS_STYLE[look].ink }}>
             {STATUS_STYLE[look].word}
           </span>
@@ -2580,53 +3348,7 @@ function Deeper({ entry, budget }: { entry: Entry; budget: Budget }) {
 
 /* ----------------------------------------------------------------- sample */
 
-const SAMPLE_MARKS: readonly (readonly [string, string])[] = [
-  ["var(--amber)", "Light T-zone shine"],
-  ["var(--terra-light)", "Natural cheek warmth"],
-  ["var(--terra)", "Two small chin spots"],
-  ["var(--amber-ink)", "Freckles, not counted"],
-];
-
-const FRECKLES = [[73, 127], [79, 133], [84, 126], [90, 131], [94, 123], [106, 122], [111, 127], [116, 132], [121, 124], [128, 130]] as const;
-
-function SampleFace() {
-  return (
-    <svg
-      viewBox="20 12 160 222"
-      className="block w-[132px] shrink-0"
-      role="img"
-      aria-label="Illustration of a face with light shine on the forehead and nose, warm cheeks, freckles and two small spots on the chin"
-    >
-      <defs>
-        <radialGradient id="sample-warmth">
-          <stop offset="0" style={{ stopColor: "var(--terra)" }} stopOpacity="0.34" />
-          <stop offset="1" style={{ stopColor: "var(--terra)" }} stopOpacity="0" />
-        </radialGradient>
-        <radialGradient id="sample-shine">
-          <stop offset="0" style={{ stopColor: "var(--amber)" }} stopOpacity="0.4" />
-          <stop offset="1" style={{ stopColor: "var(--amber)" }} stopOpacity="0" />
-        </radialGradient>
-      </defs>
-      <path d={FACE_OUTLINE} style={{ fill: "var(--well)" }} />
-      <ellipse cx="100" cy="60" rx="48" ry="30" fill="url(#sample-shine)" />
-      <ellipse cx="100" cy="130" rx="14" ry="32" fill="url(#sample-shine)" />
-      <ellipse cx="65" cy="148" rx="30" ry="24" fill="url(#sample-warmth)" />
-      <ellipse cx="135" cy="148" rx="30" ry="24" fill="url(#sample-warmth)" />
-      <g style={{ fill: "var(--amber-ink)" }} opacity="0.55">
-        {FRECKLES.map(([x, y]) => (
-          <circle key={x} cx={x} cy={y} r="1.2" />
-        ))}
-      </g>
-      <g style={{ fill: "var(--terra)" }}>
-        <circle cx="87" cy="201" r="3" />
-        <circle cx="111" cy="207" r="2.5" />
-      </g>
-      <FaceLines stroke="var(--ink)" />
-    </svg>
-  );
-}
-
-/* A complete report on an illustrated face, so a first visit can look around before taking a selfie.
+/* A complete report built from made-up data, so a first visit can look around before taking a selfie.
    Nothing here is read from or written to the device. */
 function SampleAudit({
   onBack,
@@ -2665,21 +3387,12 @@ function SampleAudit({
         </button>
       </header>
 
-      <section className="card rise p-5" aria-label="About this sample">
-        <h2 className={heading}>An example report</h2>
-        <p className={`mt-1 ${soft}`}>{noWidow("An illustrated face, not a real photo or your skin. Nothing here is saved.")}</p>
-        <div className="mt-4 flex items-center gap-4 max-[359px]:flex-col max-[359px]:gap-3">
-          <SampleFace />
-          <ul className="min-w-0 space-y-2.5">
-            {SAMPLE_MARKS.map(([color, text]) => (
-              <li key={text} className="flex items-center gap-2 text-[13px] font-semibold leading-snug">
-                <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: color }} aria-hidden="true" />
-                {text}
-              </li>
-            ))}
-          </ul>
-        </div>
-      </section>
+      <ZoneExplorer
+        result={result}
+        photo={null}
+        title="An example report"
+        note="Made-up results, not a real photo or your skin. Nothing here is saved."
+      />
 
       <Hero entry={entry} photo={null} covered={false} />
 
@@ -2702,7 +3415,6 @@ function SampleAudit({
       )}
 
       <ReadNotes result={result} />
-      <ZoneExplorer result={result} />
 
       <Protocol
         result={result}
@@ -2837,7 +3549,7 @@ function ResultView({
       <ReadNotes result={result} />
 
       {result.zone_analysis ? (
-        <ZoneExplorer result={result} />
+        <ZoneExplorer result={result} photo={photo} />
       ) : reading ? (
         <p role="status" className={`card breathe p-5 text-center ${soft}`}>
           Mapping your zones…
