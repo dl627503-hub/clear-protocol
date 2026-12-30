@@ -10,7 +10,16 @@ import {
   validateAndEnrichProtocol,
   type Finding,
   type Step,
+  type ZoneName,
 } from "./skin-engine";
+
+/* Where each marker starts when a scan gives no position: percentages across and down the photo frame. */
+export const DEFAULT_PINS: Record<ZoneName, { x: number; y: number }> = {
+  forehead_tzone: { x: 50, y: 28 },
+  under_eye: { x: 36, y: 44 },
+  cheeks_midface: { x: 28, y: 57 },
+  jawline_chin: { x: 42, y: 75 },
+};
 
 export const SAMPLE_CONTEXT = {
   goal: "Breakouts & Congestion",
@@ -85,21 +94,25 @@ export function sampleAudit(): ScanResult {
         status: "focus",
         observation: "Light shine through the center. Smooth otherwise.",
         care_note: "Cleanse gently. There’s no need to strip the oil.",
+        ...DEFAULT_PINS.forehead_tzone,
       },
       cheeks_midface: {
         status: "focus",
         observation: "Soft, even flush. No separate spots.",
         care_note: "Soothe and protect. Don’t treat it like a breakout.",
+        ...DEFAULT_PINS.cheeks_midface,
       },
       jawline_chin: {
         status: "focus",
         observation: "Two small raised spots on the chin.",
         care_note: "Dab the spot gel and leave them alone.",
+        ...DEFAULT_PINS.jawline_chin,
       },
       under_eye: {
         status: "clear",
         observation: "Nothing here to act on.",
         care_note: "Sleep and daily sunscreen are enough.",
+        ...DEFAULT_PINS.under_eye,
       },
     },
     stop_doing: [
