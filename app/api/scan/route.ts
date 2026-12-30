@@ -66,7 +66,8 @@ export type MetricKey = (typeof METRIC_KEYS)[number];
 export type ZoneStatus = (typeof ZONE_STATUSES)[number];
 
 export type Metric = { score: number; observation: string };
-export type Zone = { observation: string; care_note: string; status: ZoneStatus };
+/* x and y are where the zone's marker goes, as percentages (0 to 100) of the photo's width and height. */
+export type Zone = { observation: string; care_note: string; status: ZoneStatus; x?: number; y?: number };
 export type Phase = { expect: string; do_this: string; watch_for: string };
 export type Concern = Finding;
 export type Question = { question: string; options: string[] };
@@ -210,7 +211,7 @@ const ASSESSMENT_SCHEMA = {
   }),
   $defs: {
     metric: obj({ score: int, observation: str }),
-    zone: obj({ observation: str, care_note: str, status: oneOf(ZONE_STATUSES) }),
+    zone: obj({ observation: str, care_note: str, status: oneOf(ZONE_STATUSES), pixel_x: int, pixel_y: int }),
   },
 };
 
@@ -310,6 +311,7 @@ Fields and limits:
 - headline: at most 8 words. Each metric observation: at most 12 words.
 - skin_profile_summary: each of the four at most 18 words. root_causes are likely contributors, not certainties.
 - zone_analysis: observation and care_note at most 16 words each. status is "focus" when a counted concern sits in that zone, "hidden" when not clearly visible, otherwise "clear".
+- zone_analysis pixel_x and pixel_y: one point on this face for each zone, in pixel coordinates of this image, with 0,0 at the top left. Find where the feature really is at this head angle and crop, not where it would be on a centered, level face. forehead_tzone: middle of the visible forehead, between brows and hairline. under_eye: the skin just below one eye. cheeks_midface: center of the visible cheek. jawline_chin: the lower jawline or chin. Where both sides show, use the one turned more toward the camera, and if they are equal, the one on the left of the image. Give -1 for both when the zone is hidden.
 - stop_doing: 0 to 2 habits that could plausibly aggravate or undo what you see, each part at most 14 words.
 - clarifying_questions: exactly 1 question, the one whose answer would most change the score or plan, tied to what you saw and naming where on the face. Ask about the biggest real ambiguity first: flush versus spots, glare or product versus flaking, white cast or makeup versus dry patches, freckles versus marks, grain versus pores. For example "Is the pale patch on your left cheek glare or product, or real flaking?" with answers "Glare or product", "Real flaking", "Not sure". If nothing is ambiguous, ask about tightness after cleansing or current retinoid or acid use. Always ask one, even for clear skin. It has 2 or 3 answers of at most 4 words, and ambiguity questions include "Not sure". Never ask about pregnancy, illness, medication for a condition, age, ethnicity or identity.
 - see_professional: "" unless something warrants it.
@@ -751,6 +753,41 @@ function calibrate(a: Reading, conditions: Conditions | null): Reading {
   return a;
 }
 
+/* The app sends at most 1024 px a side. Bigger pictures are resized before Claude sees them, which would
+   shift its pixel positions, so they get none. */
+const MAX_POINT_SIDE = 1024;
+
+type Size = { width: number; height: number };
+
+/* Width and height from the JPEG's frame header. */
+function photoSize(base64: string): Size | null {
+  const bytes = Buffer.from(base64, "base64");
+  let i = 2;
+  while (i + 9 <= bytes.length && bytes[i] === 0xff) {
+    const marker = bytes[i + 1];
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      const height = bytes.readUInt16BE(i + 5);
+      const width = bytes.readUInt16BE(i + 7);
+      return width && height && width <= MAX_POINT_SIDE && height <= MAX_POINT_SIDE ? { width, height } : null;
+    }
+    i += marker === 0xff ? 1 : 2 + bytes.readUInt16BE(i + 2);
+  }
+  return null;
+}
+
+/* Claude is much more accurate in pixels than in percentages, so it answers in pixels and they are converted
+   here. A hidden zone, or a point off the picture, gets no x and y, and the screen uses its default spot. */
+function placePoints(zones: Reading["zone_analysis"], size: Size | null) {
+  for (const zone of Object.values(zones) as (Zone & { pixel_x?: number; pixel_y?: number })[]) {
+    const { pixel_x: px = -1, pixel_y: py = -1 } = zone;
+    delete zone.pixel_x;
+    delete zone.pixel_y;
+    if (!size || zone.status === "hidden" || !(px > 0 && px < size.width && py > 0 && py < size.height)) continue;
+    zone.x = Math.round((px / size.width) * 1000) / 10;
+    zone.y = Math.round((py / size.height) * 1000) / 10;
+  }
+}
+
 /* Exactly one follow-up: the model's first usable question, or one built from the findings. */
 function oneQuestion(questions: Question[], concerns: Finding[], goal: string): Question[] {
   const usable = questions
@@ -883,6 +920,8 @@ export async function POST(req: NextRequest) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) return fail("Server is missing ANTHROPIC_API_KEY.", 500);
 
+  const size = photoSize(image);
+  const dimensions = size ? `\nThe image is ${size.width} by ${size.height} pixels.` : "";
   const cancelled = new AbortController();
   const signal = AbortSignal.any([req.signal, cancelled.signal]);
   const settings = `Primary goal: ${goal}\nSkin feel: ${skinFeel}\nCurrent routine: ${routine}\nBudget for example products: ${budget}\nFilters: ${filters.join(", ") || "none"}`;
@@ -957,7 +996,7 @@ export async function POST(req: NextRequest) {
         schema: ASSESSMENT_SCHEMA,
         content: [
           { type: "image", source: { type: "base64", media_type: "image/jpeg", data: image } },
-          { type: "text", text: `${settings}${describeTelemetry(telemetry)}${followUp}\nAssess this photo.` },
+          { type: "text", text: `${settings}${describeTelemetry(telemetry)}${followUp}${dimensions}\nAssess this photo.` },
         ],
         maxTokens: 6000,
         timeout: 60_000,
@@ -991,6 +1030,7 @@ export async function POST(req: NextRequest) {
       throw new ScanError(reading.retake_reason || "Retake the photo facing a window.");
     }
     calibrate(reading, conditions);
+    placePoints(reading.zone_analysis, size);
     reading.clarifying_questions = refine?.answers.length
       ? []
       : oneQuestion(reading.clarifying_questions, reading.concerns, goal as string);
