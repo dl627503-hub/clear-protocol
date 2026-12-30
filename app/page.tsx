@@ -47,7 +47,7 @@ import {
   type WeeklySchedule,
 } from "../lib/skin-engine";
 import { analyzeAndPreparePhoto, photoStatus, type PreparedPhoto } from "../lib/vision-prep";
-import { SAMPLE_CONTEXT, sampleAudit } from "../lib/sample-audit";
+import { DEFAULT_PINS, SAMPLE_CONTEXT, sampleAudit } from "../lib/sample-audit";
 
 /* ------------------------------------------------------------------ types */
 
@@ -2136,96 +2136,232 @@ async function findFace(src: string): Promise<{ fit: FaceFit; found: boolean }> 
 
 const zoneName = (key: ZoneKey) => ZONES.find(([id]) => id === key)![1];
 
-type Anchor = { x: number; y: number; from: "above" | "below" | "left" | "right" };
+/* A marker position, in percentages. */
+type Pin = { x: number; y: number };
+type Pins = Partial<Record<ZoneKey, Pin>>;
+/* Where a marker's name pill sits: at the frame's edge, above or below it, or right beside it. */
+type Side = "above" | "below" | "left" | "right" | "near-left" | "near-right";
+/* `lift` moves a side pill up or down off its marker, and the stem runs to it from the marker at `angle`. */
+type Anchor = Pin & { from: Side; lift: number; length: number; angle: number };
+type FitSource = "found" | "centered" | "set";
 
-/* Marker and spotlight positions inside the 3:4 frame, following the same crop the photo gets. Offsets are
-   in eye gaps from the point midway between the eyes, with right and down positive. */
-function placeZones({ aspect, cx, eyes, gap, tilt }: FaceFit) {
+/* The positions the scan returned, as percentages of the photo. */
+function scannedPins(zones: StoredResult["zone_analysis"]): Pins {
+  const pins: Pins = {};
+  for (const [key] of ZONES) {
+    const { x, y } = zones?.[key] ?? {};
+    if (typeof x === "number" && typeof y === "number") pins[key] = { x, y };
+  }
+  return pins;
+}
+
+/* Spotlight width and height for each zone, in eye gaps. */
+const SPOT_SIZE: Record<ZoneKey, readonly [number, number]> = {
+  forehead_tzone: [0.88, 0.3],
+  under_eye: [0.34, 0.19],
+  cheeks_midface: [0.32, 0.34],
+  jawline_chin: [0.46, 0.25],
+};
+
+/* Marker and spotlight positions inside the 3:4 frame, following the same crop the photo gets. A marker goes
+   where the person dragged it, otherwise where the scan found the zone, otherwise to its default spot. After
+   the two eye taps, the eyes set every marker instead. */
+function placeZones(fit: FaceFit, source: FitSource, scanned: Pins, moved: Pins) {
+  const { aspect, cx, eyes, tilt } = fit;
+  const tapped = source === "set";
   const unit = (n: number) => Math.min(1, Math.max(0, n));
   const between = (n: number, low: number, high: number) => Math.min(high, Math.max(low, n));
+
+  // A photo that isn't 3:4 is cropped around the scanned points, or around the eyes without them.
+  const found = tapped ? [] : Object.values(scanned);
+  const middle = (values: number[]) => (Math.min(...values) + Math.max(...values)) / 200;
+  const focusX = found.length ? middle(found.map((p) => p.x)) : cx;
+  const focusY = found.length ? middle(found.map((p) => p.y)) : eyes;
   const zoomX = Math.max(1, aspect / 0.75);
   const zoomY = Math.max(1, 0.75 / aspect);
-  const panX = zoomX > 1 ? unit((cx * zoomX - 0.5) / (zoomX - 1)) : 0.5;
-  const panY = zoomY > 1 ? unit((eyes * zoomY - 0.42) / (zoomY - 1)) : 0.5;
+  const panX = zoomX > 1 ? unit((focusX * zoomX - 0.5) / (zoomX - 1)) : 0.5;
+  const panY = zoomY > 1 ? unit((focusY * zoomY - (found.length ? 0.5 : 0.42)) / (zoomY - 1)) : 0.5;
   const shiftX = (1 - zoomX) * panX;
   const shiftY = (1 - zoomY) * panY;
+  const toFrame = ({ x, y }: Pin): Pin => ({ x: x * zoomX + shiftX * 100, y: y * zoomY + shiftY * 100 });
+
+  // Without the eyes, the distance from forehead to chin gives the size of the face.
+  const { forehead_tzone: top, jawline_chin: bottom } = scanned;
+  const gap =
+    source === "centered" && top && bottom
+      ? between(Math.hypot(bottom.x - top.x, (bottom.y - top.y) / aspect) / 220, 0.08, 0.5)
+      : fit.gap;
+
+  // Offsets are in eye gaps from the point midway between the eyes, with right and down positive.
   const cos = Math.cos(tilt);
   const sin = Math.sin(tilt);
   const at = (dx: number, dy: number) => ({
     x: ((cx + (dx * cos - dy * sin) * gap) * zoomX + shiftX) * 100,
     y: ((eyes + (dx * sin + dy * cos) * gap * aspect) * zoomY + shiftY) * 100,
   });
-  const spot = (dx: number, dy: number, rx: number, ry: number) => {
-    const { x, y } = at(dx, dy);
-    return {
-      cx: x * 3,
-      cy: y * 4,
-      rx: rx * gap * zoomX * 300,
-      ry: ry * gap * aspect * zoomY * 400,
-      turn: (tilt * 180) / Math.PI,
-    };
-  };
+  const light = ({ x, y }: Pin, rx: number, ry: number) => ({
+    cx: x * 3,
+    cy: y * 4,
+    rx: rx * gap * zoomX * 300,
+    ry: ry * gap * aspect * zoomY * 400,
+    turn: (tilt * 180) / Math.PI,
+  });
 
-  // Each side pill sits on the side of the frame that has room for it.
+  // From the eyes, each side marker goes on the side of the frame that has room for it.
   const underSide = at(-0.5, 0.27).x >= 33 ? -1 : 1;
   const cheekSide = at(0.66, 0.74).x <= 70 ? 1 : -1;
   const under = at(underSide * 0.5, 0.27);
-  // Two pills on one side need more space between them, so the cheek marker moves lower down the cheek.
+  // Two markers on one side need more space between them, so the cheek marker moves lower down the cheek.
   const cheek = at(cheekSide * 0.66, underSide === cheekSide ? 0.98 : 0.74);
-  const brow = at(0, -0.64);
-  const chin = at(0, 1.56);
-  const anchor = (from: Anchor["from"], x: number, y: number): Anchor => ({ from, x, y });
+  const byEyes: Record<ZoneKey, Pin> = {
+    forehead_tzone: at(0, -0.64),
+    under_eye: under,
+    cheeks_midface: { x: cheek.x, y: underSide === cheekSide ? Math.max(cheek.y, under.y + 9) : cheek.y },
+    jawline_chin: at(0, 1.56),
+  };
+  const eyeLights: Record<ZoneKey, readonly (readonly [number, number, number, number])[]> = {
+    forehead_tzone: [[0, -0.62, 0.88, 0.3]],
+    under_eye: [
+      [-0.5, 0.27, 0.34, 0.19],
+      [0.5, 0.27, 0.34, 0.19],
+    ],
+    cheeks_midface: [
+      [-0.74, 0.7, 0.32, 0.34],
+      [0.74, 0.7, 0.32, 0.34],
+    ],
+    jawline_chin: [
+      [-0.7, 1.28, 0.3, 0.24],
+      [0, 1.52, 0.46, 0.25],
+      [0.7, 1.28, 0.3, 0.24],
+    ],
+  };
+
+  const pins = {} as Record<ZoneKey, Pin>;
+  const spots = {} as Record<ZoneKey, ReturnType<typeof light>[]>;
+  for (const [key] of ZONES) {
+    const own = moved[key] ?? (tapped ? undefined : scanned[key]);
+    const spot = own ? toFrame(own) : tapped ? byEyes[key] : DEFAULT_PINS[key];
+    const pin = { x: between(spot.x, 3, 97), y: between(spot.y, 3, 97) };
+    pins[key] = pin;
+    spots[key] =
+      tapped && !moved[key]
+        ? eyeLights[key].map(([dx, dy, rx, ry]) => light(at(dx, dy), rx, ry))
+        : [light(pin, ...SPOT_SIZE[key])];
+  }
 
   return {
     crop: `${panX * 100}% ${panY * 100}%`,
     toPhoto: (u: number, v: number) => ({ x: (u - shiftX) / zoomX, y: (v - shiftY) / zoomY }),
-    zones: {
-      forehead_tzone: {
-        anchor: anchor("above", between(brow.x, 16, 84), between(brow.y, 14, 80)),
-        spots: [spot(0, -0.62, 0.88, 0.3)],
-      },
-      under_eye: {
-        anchor: anchor(underSide < 0 ? "left" : "right", between(under.x, 6, 94), between(under.y, 9, 90)),
-        spots: [spot(-0.5, 0.27, 0.34, 0.19), spot(0.5, 0.27, 0.34, 0.19)],
-      },
-      cheeks_midface: {
-        anchor: anchor(
-          cheekSide > 0 ? "right" : "left",
-          between(cheek.x, 6, 94),
-          between(underSide === cheekSide ? Math.max(cheek.y, under.y + 9) : cheek.y, 10, 92),
-        ),
-        spots: [spot(-0.74, 0.7, 0.32, 0.34), spot(0.74, 0.7, 0.32, 0.34)],
-      },
-      jawline_chin: {
-        anchor: anchor("below", between(chin.x, 16, 84), between(chin.y, 24, 87)),
-        spots: [spot(-0.7, 1.28, 0.3, 0.24), spot(0, 1.52, 0.46, 0.25), spot(0.7, 1.28, 0.3, 0.24)],
-      },
-    } satisfies Record<ZoneKey, { anchor: Anchor; spots: ReturnType<typeof spot>[] }>,
+    pins,
+    spots,
   };
+}
+
+/* Chooses where each name pill goes. A marker never moves to make room. Its pill does, so that it stays in
+   the frame and clear of the other pills and markers. Sizes are in CSS pixels and match Callout. */
+function layoutPills(pins: Record<ZoneKey, Pin>, width: number): Record<ZoneKey, Anchor> {
+  type Box = readonly [left: number, top: number, right: number, bottom: number];
+  const height = (width * 4) / 3;
+  const shared = (a: Box, b: Box) =>
+    Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const point = (key: ZoneKey) => [(pins[key].x / 100) * width, (pins[key].y / 100) * height] as const;
+  const used: Box[] = [];
+  const anchors = {} as Record<ZoneKey, Anchor>;
+
+  for (const key of ["forehead_tzone", "jawline_chin", "under_eye", "cheeks_midface"] as const) {
+    const [x, y] = point(key);
+    const wide = 34 + zoneName(key).length * 6.6;
+    const near: Side = x < width / 2 ? "near-right" : "near-left";
+    const far: Side = x < width / 2 ? "near-left" : "near-right";
+    const upright = key === "forehead_tzone" ? "above" : key === "jawline_chin" ? "below" : null;
+    const sideways: Side[] = upright ? [near, far] : [x < width / 2 ? "left" : "right", near, far];
+    // Where two side pills would collide, the under-eye one tries moving up and the cheek one down.
+    const way = key === "under_eye" ? -1 : 1;
+    const level = (lift: number) => sideways.map((from) => ({ from, lift }));
+    const slid = [18, -18, 34, -34].flatMap((by) => level(by * way));
+    const upOrDown = (upright ? [upright === "above" ? "below" : "above"] : ["below", "above"]) as Side[];
+    const tries = [
+      ...(upright ? [{ from: upright as Side, lift: 0 }] : []),
+      ...level(0),
+      ...slid,
+      ...upOrDown.map((from) => ({ from, lift: 0 })),
+    ];
+    const markers = ZONES.filter(([id]) => id !== key).map(([id]): Box => {
+      const [ox, oy] = point(id);
+      return [ox - 6, oy - 6, ox + 6, oy + 6];
+    });
+
+    // The pill, stem and drawing numbers for one placement, or null when the stem wouldn't fit.
+    const shape = (from: Side, lift: number) => {
+      if (from === "above" || from === "below") {
+        const top = from === "above" ? Math.max(6, y - 60) + 7 : Math.min(height - 6, y + 60) - 37;
+        const stem: Box = from === "above" ? [x - 1, top + 30, x + 1, y - 4] : [x - 1, y + 4, x + 1, top];
+        if (stem[3] - stem[1] < 4) return null;
+        const pill: Box = [x - wide / 2, top, x + wide / 2, top + 30];
+        return { pill, stem, length: 0, angle: 0 };
+      }
+      const left =
+        from === "left" ? 6 : from === "right" ? width - 6 - wide : from === "near-right" ? x + 21 : x - 21 - wide;
+      const toPillOnRight = from === "right" || from === "near-right";
+      const room = toPillOnRight ? left - x : x - (left + wide);
+      if (room < 12) return null;
+      // The stem ends a little way under the pill, so a pill narrower than estimated leaves no gap.
+      const end = toPillOnRight ? left + 4 : left + wide - 4;
+      const pill: Box = [left, y + lift - 15, left + wide, y + lift + 15];
+      const stem: Box = [
+        Math.min(x, end) + 4,
+        Math.min(y, y + lift) - 1,
+        Math.max(x, end) - 4,
+        Math.max(y, y + lift) + 1,
+      ];
+      return { pill, stem, length: Math.hypot(end - x, lift), angle: Math.atan2(lift, end - x) };
+    };
+
+    let best: { cost: number; anchor: Anchor; boxes: Box[] } | null = null;
+    for (const { from, lift } of tries) {
+      const made = shape(from, lift);
+      if (!made) continue;
+      const { pill, stem, length, angle } = made;
+      const outside = wide * 30 - shared(pill, [4, 4, width - 4, height - 4]);
+      const cost = [...used, ...markers].reduce((sum, box) => sum + shared(pill, box) + shared(stem, box), outside * 10);
+      if (!best || cost < best.cost) {
+        best = { cost, anchor: { ...pins[key], from, lift, length, angle }, boxes: [pill, stem] };
+      }
+      if (cost < 1) break;
+    }
+    anchors[key] = best?.anchor ?? { ...pins[key], from: upright ?? near, lift: 0, length: 0, angle: 0 };
+    if (best) used.push(...best.boxes);
+  }
+  return anchors;
 }
 
 function Callout({
   zone,
-  anchor: { x, y, from },
+  anchor: { x, y, from, lift, length, angle },
   look,
   on,
   onSelect,
+  onGrab,
 }: {
   zone: ZoneKey;
   anchor: Anchor;
   look: ZoneLook;
   on: boolean;
   onSelect: (key: ZoneKey) => void;
+  onGrab: (key: ZoneKey, event: React.PointerEvent) => void;
 }) {
-  const dot = (
+  const grab = (event: React.PointerEvent) => onGrab(zone, event);
+  // The dot is small, so an invisible ring around it takes the finger too.
+  const dot = (place: string, style?: CSSProperties) => (
     <span
       aria-hidden="true"
-      className="h-[7px] w-[7px] shrink-0 rounded-full shadow-[0_0_0_3px_rgba(12,16,24,0.22)] transition-colors duration-300"
-      style={{ background: on ? "var(--amber-light)" : "#ffffff" }}
+      onPointerDown={grab}
+      className={`pointer-events-auto h-[7px] w-[7px] shrink-0 cursor-grab touch-none rounded-full shadow-[0_0_0_3px_rgba(12,16,24,0.22)] transition-colors duration-300 after:absolute after:-inset-3 after:content-[''] ${place}`}
+      style={{ background: on ? "var(--amber-light)" : "#ffffff", ...style }}
     />
   );
-  const stem = (flow: string) => (
-    <span aria-hidden="true" className={`flex-1 bg-white/90 shadow-[0_0_3px_rgba(12,16,24,0.5)] ${flow}`} />
+  const stem = (flow: string, style?: CSSProperties) => (
+    <span aria-hidden="true" className={`bg-white/90 shadow-[0_0_3px_rgba(12,16,24,0.5)] ${flow}`} style={style} />
   );
   const pill = (
     <button
@@ -2233,7 +2369,8 @@ function Callout({
       aria-pressed={on}
       aria-label={`${zoneName(zone)} on your photo, ${STATUS_STYLE[look].word}`}
       onClick={() => onSelect(zone)}
-      className="press pointer-events-auto flex h-11 shrink-0 items-center rounded-full"
+      onPointerDown={grab}
+      className="press pointer-events-auto flex h-11 shrink-0 cursor-grab touch-none select-none items-center rounded-full"
     >
       <span
         className={`flex h-[30px] items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-semibold shadow-[0_8px_18px_-8px_rgba(12,16,24,0.6),inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md backdrop-saturate-150 transition-colors duration-300 ${
@@ -2254,8 +2391,8 @@ function Callout({
         style={{ left: `${x}%`, top: head, height: `calc(${y}% + 3.5px - ${head})` }}
       >
         {pill}
-        {stem("-mt-[7px] w-px")}
-        {dot}
+        {stem("-mt-[7px] w-px flex-1")}
+        {dot("relative")}
       </div>
     );
   }
@@ -2266,49 +2403,61 @@ function Callout({
         className="absolute flex w-0 flex-col items-center"
         style={{ left: `${x}%`, top: `calc(${y}% - 3.5px)`, height: `calc(${foot} - ${y}% + 3.5px)` }}
       >
-        {dot}
-        {stem("-mb-[7px] w-px")}
+        {dot("relative")}
+        {stem("-mb-[7px] w-px flex-1")}
         {pill}
       </div>
     );
   }
-  return from === "left" ? (
-    <div
-      className="absolute left-1.5 flex -translate-y-1/2 items-center"
-      style={{ top: `${y}%`, width: `max(104px, ${x}% - 2.5px)` }}
-    >
-      {pill}
-      {stem("h-px")}
-      {dot}
-    </div>
-  ) : (
-    <div
-      className="absolute right-1.5 flex -translate-y-1/2 items-center"
-      style={{ top: `${y}%`, left: `min(${x}% - 3.5px, 100% - 110px)` }}
-    >
-      {dot}
-      {stem("h-px")}
-      {pill}
-    </div>
+
+  // The four sideways placements: at a side of the frame, or right beside the marker.
+  const beside =
+    from === "left"
+      ? { left: 6 }
+      : from === "right"
+        ? { right: 6 }
+        : from === "near-right"
+          ? { left: `calc(${x}% + 21px)` }
+          : { right: `calc(${100 - x}% + 21px)` };
+  return (
+    <>
+      {stem("absolute h-px origin-left", {
+        left: `${x}%`,
+        top: `calc(${y}% - 0.5px)`,
+        width: length,
+        transform: `rotate(${angle}rad)`,
+      })}
+      <div className="absolute flex -translate-y-1/2" style={{ top: `calc(${y}% + ${lift}px)`, ...beside }}>
+        {pill}
+      </div>
+      {dot("absolute -translate-x-1/2 -translate-y-1/2", { left: `${x}%`, top: `${y}%` })}
+    </>
   );
 }
 
 /* The selfie, with a marker on each zone and a warm spotlight on the chosen one. */
 function PhotoMap({
   photo,
+  zones,
   looks,
   selected,
   onSelect,
 }: {
   photo: string;
+  zones: StoredResult["zone_analysis"];
   looks: Record<ZoneKey, ZoneLook>;
   selected: ZoneKey;
   onSelect: (key: ZoneKey) => void;
 }) {
   const id = useId().replace(/[^a-zA-Z0-9_-]/g, "");
-  const [read, setRead] = useState<{ photo: string; fit: FaceFit; source: "found" | "centered" | "set" } | null>(null);
+  const [read, setRead] = useState<{ photo: string; fit: FaceFit; source: FitSource } | null>(null);
   // While adjusting: the eyes tapped so far, as fractions of the frame.
   const [taps, setTaps] = useState<{ u: number; v: number }[] | null>(null);
+  // Markers the person has dragged, as percentages of the photo.
+  const [moved, setMoved] = useState<{ photo: string; pins: Pins }>({ photo, pins: {} });
+  const [width, setWidth] = useState(300);
+  const frame = useRef<HTMLDivElement>(null);
+  const release = useRef<() => void>(() => {});
 
   useEffect(() => {
     let live = true;
@@ -2320,9 +2469,63 @@ function PhotoMap({
     };
   }, [photo]);
 
+  useEffect(() => {
+    if (!frame.current) return;
+    const watch = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    watch.observe(frame.current);
+    return () => {
+      watch.disconnect();
+      release.current();
+    };
+  }, []);
+
   const current = read?.photo === photo ? read : null;
-  const placed = current ? placeZones(current.fit) : null;
+  const scanned = scannedPins(zones);
+  const placed = current
+    ? placeZones(current.fit, current.source, scanned, moved.photo === photo ? moved.pins : {})
+    : null;
+  const anchors = placed ? layoutPills(placed.pins, width) : null;
   const layer = "pointer-events-none absolute inset-0 h-full w-full";
+
+  /* A press that travels a few pixels drags the marker. A shorter one stays a tap. The listeners are on the
+     window because a pill can change sides, and so be redrawn, in the middle of a drag. */
+  const grab = (zone: ZoneKey, event: React.PointerEvent) => {
+    if (!placed || !frame.current || event.button !== 0) return;
+    release.current();
+    const box = frame.current.getBoundingClientRect();
+    const { clientX, clientY, pointerId } = event;
+    const from = placed.pins[zone];
+    let dragging = false;
+    const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      const dx = e.clientX - clientX;
+      const dy = e.clientY - clientY;
+      if (!dragging) {
+        if (Math.hypot(dx, dy) < 6) return;
+        dragging = true;
+        onSelect(zone);
+      }
+      const to = placed.toPhoto(
+        Math.min(0.97, Math.max(0.03, from.x / 100 + dx / box.width)),
+        Math.min(0.97, Math.max(0.03, from.y / 100 + dy / box.height)),
+      );
+      setMoved((last) => ({
+        photo,
+        pins: { ...(last.photo === photo ? last.pins : {}), [zone]: { x: to.x * 100, y: to.y * 100 } },
+      }));
+    };
+    const end = (e: PointerEvent) => {
+      if (e.pointerId === pointerId) release.current();
+    };
+    release.current = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  };
 
   const tap = (event: React.MouseEvent<HTMLButtonElement>) => {
     if (!current || !placed || !taps || event.detail === 0) return;
@@ -2348,6 +2551,7 @@ function PhotoMap({
         tilt: Math.max(-0.5, Math.min(0.5, Math.atan2(down, across))),
       },
     });
+    setMoved({ photo, pins: {} });
     setTaps(null);
   };
 
@@ -2355,21 +2559,25 @@ function PhotoMap({
     ? taps.length
       ? "Now tap your other eye."
       : "Tap the center of one eye."
-    : current?.source === "centered"
-      ? "Couldn't find your eyes, so markers are centered."
-      : "Markers in the wrong place?";
+    : current?.source !== "set" && !Object.keys(scanned).length
+      ? "Drag a marker onto its spot."
+      : "Drag a marker to fine-tune it.";
 
   return (
     <>
-      <div className="relative isolate mt-4 aspect-[3/4] overflow-hidden rounded-[28px] bg-[var(--well)] shadow-[0_24px_48px_-30px_rgba(20,25,35,0.65)]">
+      <div
+        ref={frame}
+        className="relative isolate mt-4 aspect-[3/4] overflow-hidden rounded-[28px] bg-[var(--well)] shadow-[0_24px_48px_-30px_rgba(20,25,35,0.65)]"
+      >
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={photo}
           alt="Your selfie with a marker on each zone"
+          draggable={false}
           className="h-full w-full object-cover"
           style={{ objectPosition: placed?.crop }}
         />
-        {placed && !taps && (
+        {placed && anchors && !taps && (
           <div className="absolute inset-0" style={{ animation: "fade 0.6s ease both" }}>
             <svg viewBox="0 0 300 400" className={layer} aria-hidden="true">
               <defs>
@@ -2380,7 +2588,7 @@ function PhotoMap({
                 {ZONES.map(([key]) => (
                   <mask key={key} id={`${id}-${key}`} maskUnits="userSpaceOnUse" x="0" y="0" width="300" height="400">
                     <rect width="300" height="400" fill="#ffffff" />
-                    {placed.zones[key].spots.map((s, i) => (
+                    {placed.spots[key].map((s, i) => (
                       <ellipse
                         key={i}
                         cx={s.cx}
@@ -2416,7 +2624,7 @@ function PhotoMap({
               </defs>
               {ZONES.map(([key]) => (
                 <g key={key} className="transition-opacity duration-700" style={{ opacity: key === selected ? 1 : 0 }}>
-                  {placed.zones[key].spots.map((s, i) => (
+                  {placed.spots[key].map((s, i) => (
                     <ellipse
                       key={i}
                       cx={s.cx}
@@ -2435,10 +2643,11 @@ function PhotoMap({
                 <Callout
                   key={key}
                   zone={key}
-                  anchor={placed.zones[key].anchor}
+                  anchor={anchors[key]}
                   look={looks[key]}
                   on={key === selected}
                   onSelect={onSelect}
+                  onGrab={grab}
                 />
               ))}
             </div>
@@ -2654,7 +2863,13 @@ function ZoneExplorer({
       <p className={`mt-1 ${soft}`}>{noWidow(note ?? (photo ? "Tap a marker or a zone name." : "Tap a zone to read it."))}</p>
       {photo ? (
         <>
-          <PhotoMap photo={photo} looks={looks} selected={selected} onSelect={setSelected} />
+          <PhotoMap
+            photo={photo}
+            zones={result.zone_analysis}
+            looks={looks}
+            selected={selected}
+            onSelect={setSelected}
+          />
           <div className="mt-3 grid grid-cols-4 gap-0.5 rounded-[20px] bg-[var(--well)] p-1" role="group" aria-label="Zones">
             {ZONES.map(([key, label]) => (
               <button
